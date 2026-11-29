@@ -897,3 +897,22 @@ test('registry patch rejects a blank idempotency key before writing preparation 
   await assert.rejects(f.raw('patch_project_registry',{expectedRevision:current.revision,idempotencyKey:' \t ',projectPatches:[{path:f.project,fields:{notes:'保留原状态'}}]}),/idempotency_key_required/);
   assert.ok(fs.readFileSync(file).equals(before),'the invalid patch must not create preparation pages');
 });
+
+test('project security remediation settings persist through restart without changing another project', async t => {
+  const f = await fixture(t);
+  const other = path.join(f.base, 'another-project');
+  fs.mkdirSync(other);
+  const initial = await f.call('initialize_project_registry', {
+    legacyProjects: [{ name: 'One', path: f.project }, { name: 'Two', path: other }],
+    legacyHiddenProjects: []
+  });
+  await f.call('patch_project_registry', {
+    expectedRevision: initial.revision, idempotencyKey: 'enable-security-rule',
+    projectPatches: [{path: f.project, fields: {securityRemediationEnabled: true, securityRemediationThreshold: 4}}]
+  });
+  await f.restart();
+  const { registry } = await f.call('read_project_registry');
+  assert.equal(registry.projects.find(p => p.path === f.project).securityRemediationThreshold, 4);
+  assert.equal(registry.projects.find(p => p.path === f.project).securityRemediationEnabled, true);
+  assert.equal(Boolean(registry.projects.find(p => p.path === other).securityRemediationEnabled), false);
+});

@@ -404,13 +404,18 @@ const projects = [
           ...projects[0],
           security: {
             available: true,
-            openCriticalHigh: 1,
+            stale: true,
+            status: 'unknown',
+            openCriticalHigh: 0,
             alerts: [{ title: 'Fixture high risk', source: 'Dependabot', severity: 'high', state: 'open' }]
           }
         }, projects[1]]
       }
     });
     await securityPage.evaluate(() => document.querySelector('[data-toggle-delivery-panel]').click());
+    const staleCard = securityPage.locator('[data-delivery-action-panel]').first();
+    assert.match(await staleCard.textContent(), /待复查/);
+    assert.equal(await staleCard.locator('[data-agent-fix-security-project-path]').count(), 1, 'manual investigation remains available for cached risks');
     await securityPage.evaluate(() => {
       window.messages = [];
       const portfolio = document.getElementById('portfolio-list');

@@ -5,7 +5,7 @@ import * as fs from 'fs';
 import { commandExists, resolveCommandOnSearchPath } from './agentCli';
 import { ExternalDataLoadOptions, invalidateExternalData, loadExternalData } from './externalDataLoader';
 import { RuntimeDataRequest, sendRuntimeDataRequest } from './autonomousRuntimeControl';
-import { normalizeGlobalDataPathForExtension } from './projectRegistry';
+import { normalizeGlobalDataPathForExtension, type ProjectRegistrySnapshot } from './projectRegistry';
 
 const DELIVERY_WORKFLOW_RUN_DISPLAY_LIMIT = 3;
 const DELIVERY_WORKFLOW_RUN_FETCH_LIMIT = 20;
@@ -168,6 +168,7 @@ export interface ProjectDeliverySummary {
 }
 
 export interface ProjectSecurityAlert {
+  alertId?: string;
   source: string;
   title: string;
   severity: string;
@@ -185,6 +186,7 @@ export interface ProjectSecuritySummary {
   openTotal: number;
   status: 'healthy' | 'risk' | 'unconfigured' | 'unknown';
   alerts: ProjectSecurityAlert[];
+  lastKnownHigh?: ProjectSecurityAlert[];
   message: string;
 }
 
@@ -210,10 +212,21 @@ export interface DeliveryCacheFile {
 }
 
 export interface SecurityCacheFile {
+  complete?: boolean;
+  coverage?: Record<string, boolean>;
+  remediation?: { threshold: number; batchId: string; fingerprint: string };
+  observation?: {
+    episode?: { fingerprint: string; batchId: string };
+    openHigh: string[];
+    newlyObservedHigh: string[];
+    noLongerHigh: string[];
+    awaitingRecheck: string[];
+  };
   schemaVersion: number;
   repo: string;
   syncedAt: string;
   alerts: ProjectSecurityAlert[];
+  lastKnownHigh?: ProjectSecurityAlert[];
   message: string;
 }
 
@@ -266,7 +279,7 @@ async function commitExternalCache<T extends { repo?: string }>(globalDataPath: 
     operation: 'commit_external_refresh', input: { root: projectPath, key, ...request, cache }
   });
   const accepted = committed.state.value?.cache;
-  if (accepted !== undefined && (cache.repo === undefined || accepted.repo === cache.repo)) return accepted as T;
+  if (accepted !== undefined && (cache.repo === undefined || accepted.repo === cache.repo)) return committed.accepted ? cache : accepted as T;
   throw new Error('external_refresh_superseded');
 }
 
@@ -445,7 +458,8 @@ export function summarizeSecurityCache(repo: string, cache: SecurityCacheFile, s
     repo,
     openCriticalHigh: stale ? 0 : priorityAlerts.length,
     openTotal: stale ? 0 : openAlerts.length,
-    status: stale ? 'unknown' : priorityAlerts.length > 0 ? 'risk' : 'healthy',
+    status: stale ? 'unknown' : priorityAlerts.length > 0 ? 'risk' : cache.complete === true ? 'healthy' : 'unknown',
+    lastKnownHigh: cache.lastKnownHigh || [],
     alerts: priorityAlerts.concat(openAlerts.filter((alert) => !['critical', 'high'].includes(alert.severity))),
     message: stale ? 'Showing last synced security signals' : cache.message
   };
@@ -672,7 +686,7 @@ function runGhIssueCommand(projectPath: string, args: string[], timeout = 6000):
   };
 }
 
-function runProcessAsync(command: string, args: string[], timeout = 6000): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+function runProcessAsync(command: string, args: string[], timeout = 6000, refreshOnOutput = false): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     const child = childProcess.spawn(command, args, {
       stdio: ['ignore', 'pipe', 'pipe']
@@ -691,6 +705,7 @@ function runProcessAsync(command: string, args: string[], timeout = 6000): Promi
     child.stdout?.setEncoding('utf8');
     child.stderr?.setEncoding('utf8');
     child.stdout?.on('data', (chunk) => {
+      if (refreshOnOutput && !settled) timer.refresh();
       stdout += String(chunk || '');
     });
     child.stderr?.on('data', (chunk) => {
@@ -725,19 +740,6 @@ async function runGhIssueCommandAsync(projectPath: string, args: string[], timeo
     return { ok: false, stdout: '', stderr: 'GitHub CLI not found', repo };
   }
   const result = await runProcessAsync(ghPath, args.includes('--repo') ? args : [...args, '--repo', repo], timeout);
-  return { ...result, repo };
-}
-
-async function runGhApiCommandAsync(projectPath: string, endpoint: string, timeout = 6500, resolvedRepo?: string): Promise<{ ok: boolean; stdout: string; stderr: string; repo: string }> {
-  const repo = resolvedRepo !== undefined ? resolvedRepo : getGithubRepoSlug(projectPath);
-  if (!repo) {
-    return { ok: false, stdout: '', stderr: 'No GitHub remote', repo: '' };
-  }
-  const ghPath = resolveCommandOnSearchPath('gh');
-  if (!ghPath) {
-    return { ok: false, stdout: '', stderr: 'GitHub CLI not found', repo };
-  }
-  const result = await runProcessAsync(ghPath, ['api', endpoint], timeout);
   return { ...result, repo };
 }
 
@@ -835,55 +837,84 @@ function parseCodeScanningAlert(raw: any): ProjectSecurityAlert {
   return {
     source: String(raw?.tool?.name || 'Code scanning'),
     title: String(rule?.description || rule?.name || rule?.id || 'Code scanning alert'),
-    severity: normalizeSecuritySeverity(rule?.security_severity_level || rule?.severity || ''),
+    severity: normalizeSecuritySeverity(rule?.security_severity_level || ''),
     state: String(raw?.state || 'open').toLowerCase(),
     url: String(raw?.html_url || raw?.url || '')
   };
+}
+
+async function readSecurityAlertPages(ghPath: string, repo: string, endpoint: string, parse: (value: unknown) => ProjectSecurityAlert) {
+  const byId = new Map<string, ProjectSecurityAlert>();
+  const url = `/repos/${repo}/${endpoint}/alerts?state=open&per_page=100`;
+  const result = await runProcessAsync(ghPath, ['api', url, '--paginate', '--jq', '.[] | {number,state,html_url,security_advisory:{severity:.security_advisory.severity,summary:.security_advisory.summary},rule:{security_severity_level:.rule.security_severity_level,description:.rule.description},tool:{name:.tool.name}} | @json'], 6500, true);
+  let complete = result.ok;
+  for (const line of result.stdout.split('\n').filter(Boolean)) {
+    try {
+      const row = JSON.parse(line);
+      if (!Number.isSafeInteger(row?.number) || row.number < 1) throw new Error('invalid_alert_identity');
+      const alertId = `${repo}/${endpoint}/${row.number}`;
+      byId.set(alertId, { ...parse(row), alertId });
+    } catch {
+      complete = false;
+    }
+  }
+  return { endpoint, alerts: [...byId.values()], complete, message: complete ? '' : `${endpoint} could not be fully read` };
 }
 
 async function readProjectSecuritySummaryAsync(projectPath: string, repo: string, globalDataPath: string, request: ExternalRefreshToken, isCurrent: () => boolean): Promise<ProjectSecuritySummary> {
   if (!repo) {
     return createEmptySecuritySummary('No GitHub remote');
   }
-  if (!resolveCommandOnSearchPath('gh')) {
+  const ghPath = resolveCommandOnSearchPath('gh');
+  if (!ghPath) {
     const cache = await readExternalCache<SecurityCacheFile>(globalDataPath, projectPath, 'security', repo);
     return cache ? summarizeSecurityCache(repo, cache, true) : { ...createEmptySecuritySummary('GitHub CLI not found'), repo };
   }
-  const [dependabotResult, codeScanningResult] = await Promise.all([
-    runGhApiCommandAsync(projectPath, `/repos/${repo}/dependabot/alerts?state=open&per_page=100`, 6500, repo),
-    runGhApiCommandAsync(projectPath, `/repos/${repo}/code-scanning/alerts?state=open&per_page=100`, 6500, repo)
+  const sources = await Promise.all([
+    readSecurityAlertPages(ghPath, repo, 'dependabot', parseDependabotAlert),
+    readSecurityAlertPages(ghPath, repo, 'code-scanning', parseCodeScanningAlert)
   ]);
-  const alerts: ProjectSecurityAlert[] = [];
-  const messages: string[] = [];
-  try {
-    const dependabot = dependabotResult.ok ? JSON.parse(String(dependabotResult.stdout || '[]')) : [];
-    if (Array.isArray(dependabot)) {
-      alerts.push(...dependabot.map(parseDependabotAlert));
-    } else if (!dependabotResult.ok) {
-      messages.push(String(dependabotResult.stderr || 'Dependabot alerts unavailable').trim());
-    }
-  } catch {
-    messages.push('Dependabot alerts could not be read');
-  }
-  try {
-    const codeScanning = codeScanningResult.ok ? JSON.parse(String(codeScanningResult.stdout || '[]')) : [];
-    if (Array.isArray(codeScanning)) {
-      alerts.push(...codeScanning.map(parseCodeScanningAlert));
-    } else if (!codeScanningResult.ok) {
-      messages.push(String(codeScanningResult.stderr || 'Code scanning alerts unavailable').trim());
-    }
-  } catch {
-    messages.push('Code scanning alerts could not be read');
-  }
-  if (!dependabotResult.ok && !codeScanningResult.ok) {
-    const cache = await readExternalCache<SecurityCacheFile>(globalDataPath, projectPath, 'security', repo);
-    return cache ? summarizeSecurityCache(repo, cache, true) : {
-      ...createEmptySecuritySummary(messages.filter(Boolean).join(' / ') || 'GitHub security signals unavailable'),
-      repo
-    };
-  }
+  const alerts = sources.flatMap(source => source.alerts);
+  const messages = sources.map(source => source.message).filter(Boolean);
+  const [previous, registry] = await Promise.all([
+    readExternalCache<SecurityCacheFile>(globalDataPath, projectPath, 'security', repo),
+    requestExternalSignalData<ProjectRegistrySnapshot | null>(externalDataRoot(globalDataPath, projectPath), {
+      operation: 'read_project_registry', input: {}
+    })
+  ]);
+  const project = registry?.registry.projects.find(candidate => candidate.path === projectPath);
+  const threshold = project?.securityRemediationThreshold ?? 1;
+  const historicalHigh = [...(previous?.lastKnownHigh || []), ...(previous?.alerts || [])]
+    .filter(alert => (!alert.state || alert.state === 'open') && ['critical', 'high'].includes(alert.severity));
+  const previousHigh = new Set(historicalHigh.flatMap(alert => alert.alertId ? [alert.alertId] : []));
+  const openHigh = alerts.filter(alert => alert.state === 'open' && ['critical', 'high'].includes(alert.severity)).map(alert => alert.alertId!).sort();
+  const remaining = new Set(openHigh);
+  const covered = new Set(sources.filter(source => source.complete).map(source => source.endpoint));
+  const missing = [...previousHigh].filter(id => !remaining.has(id));
+  const observed = new Set(alerts.map(alert => alert.alertId));
+  const verifiedSource = (id: string) => observed.has(id) || covered.has(id.split('/').slice(-2)[0]);
+  const awaitingRecheck = new Set(missing.filter(id => !verifiedSource(id)));
+  const retained = historicalHigh.filter(alert => alert.alertId ? awaitingRecheck.has(alert.alertId) : covered.size < sources.length);
+  const tracked = [...openHigh, ...awaitingRecheck].sort();
+  const fingerprint = crypto.createHash('sha256').update(JSON.stringify(tracked)).digest('hex');
+  const episode = previous?.observation?.episode;
+  const batchId = episode?.fingerprint === fingerprint ? episode.batchId : request.requestId;
   const cache: SecurityCacheFile = {
-    schemaVersion: 1,
+    lastKnownHigh: retained,
+    ...(project?.securityRemediationEnabled === true && !registry?.registry.hiddenProjects.includes(projectPath)
+      && Number.isSafeInteger(threshold) && threshold > 0 && openHigh.length >= threshold
+      ? { remediation: { threshold, batchId, fingerprint } }
+      : {}),
+    observation: {
+      ...(tracked.length ? { episode: { fingerprint, batchId } } : {}),
+      openHigh,
+      newlyObservedHigh: openHigh.filter(id => !previousHigh.has(id)),
+      noLongerHigh: missing.filter(verifiedSource),
+      awaitingRecheck: [...awaitingRecheck]
+    },
+    coverage: Object.fromEntries(sources.map(source => [source.endpoint, source.complete])),
+    complete: sources.every(source => source.complete),
+    schemaVersion: 2,
     repo,
     syncedAt: new Date().toISOString(),
     alerts: alerts.filter((alert) => alert.title || alert.source),

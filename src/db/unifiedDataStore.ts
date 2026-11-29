@@ -6504,7 +6504,11 @@ export class UnifiedDataStore {
       || input.selectedProjectPath !== undefined && input.selectedProjectPath !== '' && !validPath(input.selectedProjectPath)) throw new Error('invalid_project_registry_patch');
     for (const patch of input.projectPatches || []) {
       if (!patch || !validPath(patch.path) || patch.remove !== undefined && typeof patch.remove !== 'boolean'
-        || patch.fields !== undefined && (!patch.fields || Array.isArray(patch.fields) || typeof patch.fields !== 'object' || Object.entries(patch.fields).some(([key, value]) => !fields.has(key) || typeof value !== 'string'))
+        || patch.fields !== undefined && (!patch.fields || Array.isArray(patch.fields) || typeof patch.fields !== 'object' || Object.entries(patch.fields).some(([key, value]) => {
+          if (key === 'securityRemediationEnabled') return typeof value !== 'boolean';
+          if (key === 'securityRemediationThreshold') return !Number.isSafeInteger(value) || Number(value) < 1;
+          return !fields.has(key) || typeof value !== 'string';
+        }))
         || patch.remove !== true && patch.fields === undefined) throw new Error('invalid_project_registry_patch');
     }
     for (const patch of input.hiddenPatches || []) if (!patch || !validPath(patch.path) || typeof patch.hidden !== 'boolean') throw new Error('invalid_project_registry_patch');

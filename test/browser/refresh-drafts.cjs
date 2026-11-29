@@ -66,6 +66,8 @@ const settings = { cliPath: 'agy', language: 'zh', globalPrompt: 'Saved prompt',
         check(await page.locator('#project-name-input').inputValue() === 'Project B', 'switch shows target project settings');
         await projects(project.path);
         check(await page.locator('#project-name-input').inputValue() === 'Draft A', 'return restores project draft');
+        await page.locator('#project-security-remediation').check();
+        await page.locator('#project-security-threshold').fill('4');
         await page.locator('#project-autonomy-enabled').uncheck();
         await page.locator('#project-tool-network-disabled').uncheck();
       } else {
@@ -207,6 +209,7 @@ const settings = { cliPath: 'agy', language: 'zh', globalPrompt: 'Saved prompt',
       const saved = await page.evaluate(() => window.messages.filter(m => m.command === 'settings.update' || m.command === 'project.updateMetadata'));
       const save = saved.find(m => m.command === (surface === 'roadmap' ? 'project.updateMetadata' : 'settings.update'));
       if (surface === 'roadmap') check(!saved.some(m => m.command === 'settings.update'), 'project save only writes project settings');
+      if (surface === 'roadmap') check(save.securityRemediationEnabled === true && save.securityRemediationThreshold === 4, 'project save carries the security trigger and threshold');
       if (surface === 'roadmap') check(save.autonomyEnabled === false, 'project save carries the explicit autonomy choice');
       if (surface === 'roadmap') check(save.toolNetworkDisabled === false, 'project save carries the explicit tool network choice');
       await page.locator('#btn-toggle-settings').click();

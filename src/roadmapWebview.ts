@@ -2129,6 +2129,14 @@ export function getWebviewHtml(webview: vscode.Webview, context: vscode.Extensio
           <span class="settings-help" id="help-project-autonomy">SoloMap works in an isolated copy and never pushes, deploys, or changes the project you are currently editing. Work waits if safe isolation is unavailable.</span>
         </span>
       </label>
+      <label class="settings-toggle-row" for="project-security-remediation">
+        <input type="checkbox" id="project-security-remediation">
+        <span class="settings-lbl-title" id="label-security-remediation">Automatically fix security alerts</span>
+      </label>
+      <div class="settings-field">
+        <label class="settings-lbl-title" for="project-security-threshold" id="label-security-threshold">Start when high or critical alerts reach</label>
+        <input class="settings-input" id="project-security-threshold" type="number" min="1" step="1" value="1" required>
+      </div>
       <label class="settings-toggle-row" for="project-tool-network-disabled">
         <input type="checkbox" id="project-tool-network-disabled">
         <span class="settings-toggle-copy">
@@ -2253,6 +2261,8 @@ export function getWebviewHtml(webview: vscode.Webview, context: vscode.Extensio
     const projectDescriptionInput = document.getElementById('project-description-input');
     const projectNotesInput = document.getElementById('project-notes-input');
     const projectAutonomyEnabled = document.getElementById('project-autonomy-enabled');
+    const securityRemediationEnabled = document.getElementById('project-security-remediation');
+    const securityRemediationThreshold = document.getElementById('project-security-threshold');
     const projectToolNetworkDisabled = document.getElementById('project-tool-network-disabled');
     let currentLanguage = 'zh';
     let currentNodes = [];
@@ -2286,6 +2296,8 @@ export function getWebviewHtml(webview: vscode.Webview, context: vscode.Extensio
         name: projectNameInput.value,
         description: projectDescriptionInput.value,
         notes: projectNotesInput.value,
+        securityRemediationEnabled: securityRemediationEnabled.checked,
+        securityRemediationThreshold: securityRemediationThreshold.value,
         autonomyEnabled: Boolean(projectAutonomyEnabled && projectAutonomyEnabled.checked),
         toolNetworkDisabled: Boolean(projectToolNetworkDisabled && projectToolNetworkDisabled.checked),
         type: getSoloSelectValue(projectTypeSelect),
@@ -2302,6 +2314,8 @@ export function getWebviewHtml(webview: vscode.Webview, context: vscode.Extensio
         : id === 'project-notes-input' ? 'notes'
         : id === 'project-type-select' ? 'projectType'
         : id === 'project-priority-select' ? 'priority'
+        : id === 'project-security-remediation' ? 'securityRemediationEnabled'
+        : id === 'project-security-threshold' ? 'securityRemediationThreshold'
         : id === 'project-autonomy-enabled' ? 'autonomyEnabled'
         : id === 'project-tool-network-disabled' ? 'toolNetworkDisabled' : '';
       if (!key) return;
@@ -2488,6 +2502,8 @@ export function getWebviewHtml(webview: vscode.Webview, context: vscode.Extensio
         projectNotesPlaceholder: '补充边界、目标、提醒或协作上下文...',
         projectType: '项目类别',
         projectPriority: '项目优先级',
+        securityRemediation: '自动发起安全整改',
+        securityThreshold: '高危或严重告警达到几项时启动',
         projectAutonomy: '自动完成本地结果（含提交）',
         projectAutonomyHelp: 'SoloMap 只会在隔离副本中修改、验证并创建本地提交；不会推送、部署，也不会改动你正在编辑的项目。设备无法安全隔离时会保持等待。',
         projectToolNetwork: '禁止任务工具联网',
@@ -2712,6 +2728,8 @@ export function getWebviewHtml(webview: vscode.Webview, context: vscode.Extensio
         projectNotesPlaceholder: 'Add boundaries, goals, reminders, or collaboration context...',
         projectType: 'Category',
         projectPriority: 'Priority',
+        securityRemediation: 'Automatically fix security alerts',
+        securityThreshold: 'Start when high or critical alerts reach',
         projectAutonomy: 'Automatically complete local results (including commits)',
         projectAutonomyHelp: 'SoloMap only edits, verifies, and commits in an isolated copy. It never pushes, deploys, or changes the project you are editing. Work waits when safe isolation is unavailable.',
         projectToolNetwork: 'Block task tools from the network',
@@ -3148,6 +3166,8 @@ export function getWebviewHtml(webview: vscode.Webview, context: vscode.Extensio
       setText('label-project-notes', t('projectNotes'));
       setText('label-project-type', t('projectType'));
       setText('label-project-priority', t('projectPriority'));
+      setText('label-security-remediation', t('securityRemediation'));
+      setText('label-security-threshold', t('securityThreshold'));
       setText('label-project-autonomy', t('projectAutonomy'));
       setText('help-project-autonomy', t('projectAutonomyHelp'));
       setText('label-project-tool-network', t('projectToolNetwork'));
@@ -3924,6 +3944,7 @@ export function getWebviewHtml(webview: vscode.Webview, context: vscode.Extensio
       if (!projectPath) return;
       captureProjectSettingsDraft();
       const dirty = projectSettingsDirtyKeys.get(projectPath) || new Set();
+      if ((dirty.has('securityRemediationThreshold') || securityRemediationEnabled.checked) && !securityRemediationThreshold.reportValidity()) return;
       const requestId = 'roadmap-project-save-' + (++settingsRequestSeq);
       projectSettingsSaves.set(requestId, { requestId, projectPath, draft: projectSettingsDrafts.get(projectPath) });
       const payload = {
@@ -3942,6 +3963,8 @@ export function getWebviewHtml(webview: vscode.Webview, context: vscode.Extensio
       if (dirty.has('notes')) payload.notes = projectNotesInput ? projectNotesInput.value.trim() : '';
       if (dirty.has('projectType')) payload.projectType = getSoloSelectValue(projectTypeSelect);
       if (dirty.has('priority')) payload.priority = getSoloSelectValue(projectPrioritySelect);
+      if (dirty.has('securityRemediationEnabled')) payload.securityRemediationEnabled = securityRemediationEnabled.checked;
+      if (dirty.has('securityRemediationThreshold')) payload.securityRemediationThreshold = securityRemediationThreshold.valueAsNumber;
       if (dirty.has('autonomyEnabled')) payload.autonomyEnabled = Boolean(projectAutonomyEnabled && projectAutonomyEnabled.checked);
       if (dirty.has('toolNetworkDisabled')) payload.toolNetworkDisabled = Boolean(projectToolNetworkDisabled && projectToolNetworkDisabled.checked);
       if (dirty.has('projectPath')) {
@@ -4094,6 +4117,8 @@ export function getWebviewHtml(webview: vscode.Webview, context: vscode.Extensio
         if (projectPathInput) projectPathInput.value = '';
         if (projectDescriptionInput) projectDescriptionInput.value = '';
         if (projectNotesInput) projectNotesInput.value = '';
+        securityRemediationEnabled.checked = false;
+        securityRemediationThreshold.value = '1';
         if (projectAutonomyEnabled) projectAutonomyEnabled.checked = false;
         if (projectToolNetworkDisabled) projectToolNetworkDisabled.checked = false;
         setSoloSelectOptions(projectTypeSelect, getProjectTypeOptions(), 'core_product');
@@ -4104,6 +4129,8 @@ export function getWebviewHtml(webview: vscode.Webview, context: vscode.Extensio
       if (projectPathInput) projectPathInput.value = project.path || '';
       if (projectDescriptionInput) projectDescriptionInput.value = project.description || '';
       if (projectNotesInput) projectNotesInput.value = project.notes || '';
+      securityRemediationEnabled.checked = project.securityRemediationEnabled === true;
+      securityRemediationThreshold.value = String(project.securityRemediationThreshold ?? 1);
       if (projectAutonomyEnabled) projectAutonomyEnabled.checked = Boolean(project.autonomyEnabled);
       if (projectToolNetworkDisabled) projectToolNetworkDisabled.checked = Boolean(project.toolNetworkDisabled);
       setSoloSelectOptions(projectTypeSelect, getProjectTypeOptions(), project.type || 'core_product');

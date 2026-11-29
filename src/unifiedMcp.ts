@@ -258,7 +258,7 @@ export function registerUnifiedMcpTools(server: McpServer, source: UnifiedMcpSou
     model: z.string().min(1).max(1024).optional(),
     idempotencyKey: z.string().min(1).max(256)
   }, false, input => source.call('start_conversation', input));
-  if (options.projectSignals) register('solomap_project_signals', '读取各已登记项目卡片已入库的原始数据，不请求外部服务。省略参数读取项目目录（status=projects，content拼接后含projects与kinds），cursor非空时只传cursor继续；提供project（项目ID、路径或唯一名称）和kind读取Issues、PR、Actions/Release或安全告警。content是JSON文本：始终拼接全部页content后解析，不把片段当完整JSON。数据分页用相同project、kind和返回的cursor继续，固定版本；项目列表变化时报project_list_changed，从头列出。syncedAt表示同步时间，not_synced表示尚无缓存，不能解释为没有问题。处理问题时把项目及证据交给solomap_start_conversation，再用solomap_get_conversation查询结果。', {
+  if (options.projectSignals) register('solomap_project_signals', '读取各已登记项目卡片已入库的原始数据，不请求外部服务。省略参数读取项目目录（status=projects，content拼接后含projects与kinds），cursor非空时只传cursor继续；提供project（项目ID、路径或唯一名称）和kind读取Issues、PR、Actions/Release或安全告警。content是JSON文本：始终拼接全部页content后解析，不把片段当完整JSON。数据分页用相同project、kind和返回的cursor继续，固定版本；项目列表变化时报project_list_changed，从头列出。syncedAt表示同步时间，not_synced表示尚无缓存，不能解释为没有问题。安全快照中 coverage 表示各来源是否完整，observation 记录本次高危、新观察到、已不再列为高危和仍待复查的告警标识。旧快照缺少覆盖信息时不能确认清零；不再列为高危也不能单独证明本地修复生效。处理问题时把项目及证据交给solomap_start_conversation，再用solomap_get_conversation查询结果。', {
     project: z.string().trim().min(1).max(4096).optional(), kind: z.enum(projectSignalKinds).optional(), cursor: z.string().min(1).max(2048).optional()
   }, true, input => source.call('project_signals', input));
   if (source.projectSignalsOnly) return;

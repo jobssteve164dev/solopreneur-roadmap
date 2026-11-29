@@ -6448,7 +6448,7 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
         deliveryActionRunAudit: '运行安全审计',
         deliveryActionFixSecurity: '交给 Agent 修复安全风险',
         deliveryActionFixFoundation: '补齐项目基座',
-        deliveryActionSecurityUnknown: '安全审计未配置或暂无权限。',
+        deliveryActionSecurityUnknown: '待复查',
         pullRequestActionTitle: 'Pull Requests',
         pullRequestActionOpen: '待处理 PR',
         pullRequestActionReview: '交给 Agent 审核',
@@ -6959,7 +6959,7 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
         deliveryActionRunAudit: 'Run security audit',
         deliveryActionFixSecurity: 'Ask Agent to fix security risk',
         deliveryActionFixFoundation: 'Complete project foundation',
-        deliveryActionSecurityUnknown: 'Security audit is not configured or authorized yet.',
+        deliveryActionSecurityUnknown: 'Awaiting verification',
         pullRequestActionTitle: 'Pull Requests',
         pullRequestActionOpen: 'Open PRs',
         pullRequestActionReview: 'Ask Agent to review',
@@ -11822,7 +11822,7 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
 
     function buildSecurityActionPrompt(project) {
       const security = project && project.security ? project.security : {};
-      const alerts = Array.isArray(security.alerts) ? security.alerts : [];
+      const alerts = [...(security.alerts || []), ...(security.lastKnownHigh || [])];
       const alertSummary = alerts.length
         ? alerts.map((alert, index) => (index + 1) + '. ' + (alert.title || alert.source || 'Security alert') + ' · ' + (alert.source || 'Security') + ' · ' + (alert.severity || 'unknown') + (alert.url ? '\\n' + alert.url : '')).join('\\n')
         : (currentLanguage === 'zh' ? '当前没有保留下来的风险明细，请重新读取 GitHub security alerts。' : 'No security alert details are preserved. Re-read GitHub security alerts.');
@@ -12249,7 +12249,7 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
         : [];
       const pullRequestItems = pullRequests && Array.isArray(pullRequests.items) ? pullRequests.items : [];
       const pullRequestOpenCount = Math.max(Number(pullRequests && pullRequests.open || 0), pullRequestItems.length);
-      const securityRiskCount = Math.max(Number(security && security.openCriticalHigh || 0), securityAlerts.length);
+      const securityRiskCount = security && security.stale ? 0 : Math.max(Number(security && security.openCriticalHigh || 0), securityAlerts.length);
       const hasSecurityRisk = securityRiskCount > 0;
       const hasOpenPullRequests = pullRequestOpenCount > 0;
       if ((!delivery || (!delivery.available && !delivery.loading && !delivery.message)) && (!pullRequests || (!pullRequests.available && !pullRequests.loading && !pullRequests.message)) && !security && !hasFoundationGap) {
@@ -12360,12 +12360,14 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
         + '</button>'
         + '</div>'
         + '<div class="delivery-grid">'
-        + '<div class="delivery-card checks-card ' + (hasSecurityRisk ? 'card-failed' : 'card-healthy') + '">'
+        + '<div class="delivery-card checks-card ' + (hasSecurityRisk ? 'card-failed' : security && security.status === 'healthy' ? 'card-healthy' : '') + '">'
         + '<div class="delivery-card-title"><span class="codicon codicon-shield"></span>' + escapeHtml(t('deliveryActionSecurity')) + '</div>'
         + '<div class="delivery-card-value">'
         + (hasSecurityRisk
           ? '<span class="failed-count-highlight">' + securityRiskCount + ' ' + (currentLanguage === 'zh' ? '个高危' : 'high risk') + '</span>'
-          : '<span class="healthy-highlight">' + escapeHtml(security && security.available ? t('securitySignalHealthy') : t('deliveryActionSecurityUnknown')) + '</span>')
+          : security && security.status === 'healthy'
+            ? '<span class="healthy-highlight">' + escapeHtml(t('securitySignalHealthy')) + '</span>'
+            : '<span>' + escapeHtml(t('deliveryActionSecurityUnknown')) + '</span>')
         + '</div>'
         + '</div>'
         + '<div class="delivery-card checks-card ' + (hasOpenPullRequests ? 'card-failed' : 'card-healthy') + '">'
@@ -12453,7 +12455,7 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
             + escapeHtml(t('deliveryActionAgent'))
             + '</button>'
           : '')
-        + (hasSecurityRisk
+        + (hasSecurityRisk || securityAlerts.length > 0 || (security && security.lastKnownHigh && security.lastKnownHigh.length > 0)
           ? '<button class="delivery-action-btn primary-btn pulse-glow" data-agent-fix-security-project-path="' + escapeHtml(project.path) + '">'
             + '<span class="codicon codicon-shield"></span>'
             + escapeHtml(t('deliveryActionFixSecurity'))

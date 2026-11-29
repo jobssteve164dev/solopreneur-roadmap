@@ -433,15 +433,7 @@ const solomapGitDiffContent = new Map<string, string>();
 
 const hasProEntitlement = hasProEntitlementForSettings;
 
-interface SolopreneurProject {
-  name: string;
-  path: string;
-  type?: string;
-  priority?: string;
-  description?: string;
-  notes?: string;
-  pinnedAt?: string;
-}
+type SolopreneurProject = import('./projectRegistry.js').SolopreneurProject;
 
 interface ProjectRegistryFile {
   schemaVersion: number;
@@ -2800,7 +2792,9 @@ async function handleSharedWebviewAction(
           ...(Object.prototype.hasOwnProperty.call(request, 'projectType') ? { type: request.projectType } : {}),
           ...(Object.prototype.hasOwnProperty.call(request, 'priority') ? { priority: request.priority } : {}),
           ...(Object.prototype.hasOwnProperty.call(request, 'description') ? { description: request.description } : {}),
-          ...(Object.prototype.hasOwnProperty.call(request, 'notes') ? { notes: request.notes } : {})
+          ...(Object.prototype.hasOwnProperty.call(request, 'notes') ? { notes: request.notes } : {}),
+          ...(request.securityRemediationEnabled !== undefined ? { securityRemediationEnabled: request.securityRemediationEnabled } : {}),
+          ...(request.securityRemediationThreshold !== undefined ? { securityRemediationThreshold: request.securityRemediationThreshold } : {})
         }, false, changesPath ? String(request.newProjectPath || '') : undefined,
         updatesAutonomy ? {
           enabled: Boolean(request.autonomyEnabled),
@@ -4483,7 +4477,7 @@ function scheduleProjectRunIndexBackfill(context: vscode.ExtensionContext, proje
 async function updateProjectMetadata(
   context: vscode.ExtensionContext,
   projectPath: string,
-  updates: Partial<Pick<SolopreneurProject, 'name' | 'type' | 'priority' | 'description' | 'notes'>>,
+  updates: Partial<Pick<SolopreneurProject, 'name' | 'type' | 'priority' | 'description' | 'notes' | 'securityRemediationEnabled' | 'securityRemediationThreshold'>>,
   broadcast = true,
   newProjectPath?: string,
   autonomyUpdate?: { enabled: boolean; toolNetworkDisabled: boolean }
@@ -4517,7 +4511,7 @@ async function updateProjectMetadata(
       throw new Error(`目标文件夹不是已移动的 SoloMap 项目：${effectiveProjectPath}`);
     }
   }
-  const fields = Object.fromEntries(Object.entries(updates).filter(([, value]) => value !== undefined).map(([key, value]) => [key, key === 'name' ? String(value || projectName(effectiveProjectPath)) : String(value || '')]));
+  const fields = Object.fromEntries(Object.entries(updates).filter(([, value]) => value !== undefined).map(([key, value]) => [key, key === 'securityRemediationEnabled' || key === 'securityRemediationThreshold' ? value : key === 'name' ? String(value || projectName(effectiveProjectPath)) : String(value || '')]));
   if (pathChanged) {
     const idempotencyKey = `project-path:${crypto.randomUUID()}`;
     let moved = false;

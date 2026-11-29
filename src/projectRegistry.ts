@@ -11,6 +11,8 @@ export interface SolopreneurProject {
   description?: string;
   notes?: string;
   pinnedAt?: string;
+  securityRemediationEnabled?: boolean;
+  securityRemediationThreshold?: number;
 }
 
 export interface ProjectRegistryFile {
@@ -158,6 +160,9 @@ export function normalizeProjectsForStorage(projects: SolopreneurProject[]): Sol
       name: String(project.name || projectName(project.path || '')).trim(),
       path: String(project.path || '').trim(),
       ...(project.type ? { type: String(project.type) } : {}),
+      ...(project.securityRemediationEnabled === true ? { securityRemediationEnabled: true } : {}),
+      ...(Number.isSafeInteger(project.securityRemediationThreshold) && Number(project.securityRemediationThreshold) > 0
+        ? { securityRemediationThreshold: project.securityRemediationThreshold } : {}),
       ...(project.priority ? { priority: String(project.priority) } : {}),
       ...(project.description ? { description: String(project.description) } : {}),
       ...(project.notes ? { notes: String(project.notes) } : {}),
