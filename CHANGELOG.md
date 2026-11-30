@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.660 - 2026-11-30
+
+### Added
+- close project security remediation loop (6426f92)
+- track project security observations and remediation thresholds (811a67b)
+
+### Release Checks
+- Built from repository commits and packaged by the release workflow.
+- Marketplace and Open VSX publishing are handled by CI; Open VSX visibility may lag after publish succeeds.
+
 ## 0.0.659 - 2026-11-26
 
 - Maintenance release.
