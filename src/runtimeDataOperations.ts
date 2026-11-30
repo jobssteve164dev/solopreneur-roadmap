@@ -25,7 +25,7 @@ import { executeTelegramExtensionCommand } from './telegramExtensionBridge';
 import { persistTelegramRuntimeSecret } from './telegramRuntimeConfig';
 import { migrationRunKinds, soloConversationRunKinds } from './runLifecycleTypes';
 import { projectSignalProjects, readProjectSignals } from './projectSignalsRead';
-import { closeProjectIssue, closeProjectPullRequest, createProjectIssue, loadExternalDeliverySummary, loadExternalIssueSummary, loadExternalPullRequestSummary, loadExternalSecuritySummary, readCachedIssueDetails, readProjectIssueDetails, resolveGithubRepoSlug } from './projectExternalSignals';
+import { closeProjectIssue, closeProjectPullRequest, createProjectIssue, loadExternalDeliverySummary, loadExternalIssueSummary, loadExternalPullRequestSummary, loadExternalSecuritySummary, readCachedIssueDetails, readProjectIssueDetails, resolveGithubRepoSlug, summarizeSecurityCache, type SecurityCacheFile } from './projectExternalSignals';
 import { createInteractionBudgetAt } from './interactionBudget';
 import { createLocalDiagnosticTrace, withLocalDiagnosticTrace } from './localDiagnostics';
 import { createPreSessionGitCommit, retainPreSessionGitCommit } from './preSessionGit';
@@ -33,7 +33,7 @@ import { moveUntrackedFilesToRollbackSafety } from './rollbackSafety';
 import { buildAgentImpactSummaryFromProjectRuns, readRunsFromRunIndexEntries, type AgentImpactProject, type AgentImpactRun } from './agentImpact';
 import type { AgentRunPreparationInput } from './agentRunPreparation.js';
 import type { AgentLaunchOptions } from './db/agentLaunchPublication.js';
-import { todayRoadmapSnapshotRevision } from './todayDecisionInputs.js';
+import { todayRoadmapSnapshotRevision, todaySecurityRevision } from './todayDecisionInputs.js';
 import { signLearningDelivery, verifyLearningDelivery } from './learningDelivery.js';
 import { continueRuntimeWork, readRuntimeWorkContinuation, RuntimeExecutionScheduler } from './runtimePriorityScheduler.js';
 
@@ -562,14 +562,18 @@ export function createRuntimeDataOperations(store: UnifiedDataStore, workspaceCo
         const roots = input.roots.slice(offset, offset + limit);
         const items = await Promise.all(roots.map(async rawRoot => {
           const root = String(rawRoot);
+          let securityRevision = '';
           try {
             const project = await readProject({ root });
-            if (!project) return { root, revision: '' };
-            return { root, revision: store.readTodayRoadmapRevision(project.projectId) };
+            if (!project) return { root, revision: '', securityRevision: '' };
+            const security = store.readAnalysisState(project.projectId, 'external', 'security');
+            const remediation = store.readAnalysisState(project.projectId, 'security-remediation', 'current');
+            securityRevision = todaySecurityRevision(security.value, remediation.value);
+            return { root, revision: store.readTodayRoadmapRevision(project.projectId), securityRevision };
           } catch (error) {
             const code = (error as NodeJS.ErrnoException)?.code;
-            if (error instanceof Error && error.message === 'roadmap_import_required') return { root, revision: '', unavailable: true };
-            if (code === 'ENOENT' || (error instanceof Error && (error.message.startsWith('roadmap_csv_invalid:') || /\bENOENT\b/.test(error.message)))) return { root, revision: '' };
+            if (error instanceof Error && error.message === 'roadmap_import_required') return { root, revision: '', securityRevision, unavailable: true };
+            if (code === 'ENOENT' || (error instanceof Error && (error.message.startsWith('roadmap_csv_invalid:') || /\bENOENT\b/.test(error.message)))) return { root, revision: '', securityRevision };
             throw error;
           }
         }));
@@ -581,25 +585,36 @@ export function createRuntimeDataOperations(store: UnifiedDataStore, workspaceCo
         const limit = Math.max(1, Math.min(20, Number(input.limit || 20)));
         if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(limit)) throw new Error('invalid_shadow_decision_query');
         const roots = input.roots.slice(offset, offset + limit);
-        const items: Array<{ root: string; nodes: unknown[]; revision?: string; unavailable?: boolean; invalid?: boolean }> = [];
+        const items: Array<{ root: string; nodes: unknown[]; revision?: string; securityRevision?: string; security?: unknown; unavailable?: boolean; invalid?: boolean }> = [];
         for (const rawRoot of roots) {
           const root = String(rawRoot);
+          let securityRevision = todaySecurityRevision(null, null);
+          let security: unknown;
           try {
             const project = await readProject({ root });
             if (!project) {
-              items.push({ root, nodes: [], unavailable: true });
+              items.push({ root, nodes: [], securityRevision, unavailable: true });
               continue;
             }
+            const securityState = store.readAnalysisState(project.projectId, 'external', 'security');
+            const remediationState = store.readAnalysisState(project.projectId, 'security-remediation', 'current');
+            const envelope = securityState.value && typeof securityState.value === 'object' ? securityState.value as Record<string, unknown> : null;
+            const cache = (envelope?.cache && typeof envelope.cache === 'object' ? envelope.cache : envelope) as SecurityCacheFile | null;
+            security = cache && typeof cache.repo === 'string' && Array.isArray(cache.alerts)
+              ? { ...summarizeSecurityCache(cache.repo, cache), ...(remediationState.value ? { remediation: remediationState.value } : {}) }
+              : undefined;
+            securityRevision = todaySecurityRevision(securityState.value, remediationState.value);
             const snapshot = store.readRoadmapByProject(project.projectId);
-            items.push({ root, nodes: snapshot.nodes, revision: todayRoadmapSnapshotRevision(snapshot) });
+            items.push({ root, nodes: snapshot.nodes, revision: todayRoadmapSnapshotRevision(snapshot), security,
+              securityRevision });
           } catch (error) {
             const code = (error as NodeJS.ErrnoException)?.code;
             if (error instanceof Error && error.message === 'roadmap_import_required') {
-              items.push({ root, nodes: [], unavailable: true });
+              items.push({ root, nodes: [], securityRevision, security, unavailable: true });
               continue;
             }
             if (code === 'ENOENT' || (error instanceof Error && (error.message.startsWith('roadmap_csv_invalid:') || /\bENOENT\b/.test(error.message)))) {
-              items.push({ root, nodes: [], invalid: true });
+              items.push({ root, nodes: [], securityRevision, security, invalid: true });
               continue;
             }
             throw error;
@@ -769,6 +784,7 @@ export function createRuntimeDataOperations(store: UnifiedDataStore, workspaceCo
       case 'migrate_host_secret_state': return store.publishHostSecretMigration(input as unknown as Parameters<UnifiedDataStore['publishHostSecretMigration']>[0],publicationCommit(request));
       case 'project_cognitive_runtime_config': return store.publishCognitiveRuntimeConfig(input as Parameters<UnifiedDataStore['projectCognitiveRuntimeConfig']>[0], publicationCommit(request));
       case 'read_project_autonomy_authorization': return store.readProjectAutonomyAuthorization(input as Parameters<UnifiedDataStore['readProjectAutonomyAuthorization']>[0]);
+      case 'read_project_active_run_count': return store.readProjectActiveRunCount(input as Parameters<UnifiedDataStore['readProjectActiveRunCount']>[0]);
       case 'patch_project_autonomy_authorization': return store.publishProjectAutonomyAuthorization(input as unknown as Parameters<UnifiedDataStore['publishProjectAutonomyAuthorization']>[0],publicationCommit(request));
       case 'revoke_project_autonomy_authorizations': return store.publishProjectAutonomyRevocation(input as Parameters<UnifiedDataStore['publishProjectAutonomyRevocation']>[0],publicationCommit(request));
       case 'append_diagnostic_event': return store.publishDiagnosticEvent(input as unknown as Parameters<UnifiedDataStore['publishDiagnosticEvent']>[0], publicationCommit(request));

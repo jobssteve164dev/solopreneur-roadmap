@@ -213,13 +213,13 @@ export async function readDatabaseTodaySourceRevision(
 ): Promise<string | null> {
   try {
     const globalRoot = normalizeGlobalDataPathForExtension(globalDataPath, projects[0]?.path);
-    const roots = projects.map(project => project.path), items: Array<{ root: string; revision: string; unavailable?: boolean }> = [];
+    const roots = projects.map(project => project.path), items: Array<{ root: string; revision: string; securityRevision?: string; unavailable?: boolean }> = [];
     let offset = 0, learningRevision = '';
     for (;;) {
       const result = operation
         ? await operation({ operation: 'read_today_roadmaps', input: { roots, offset, limit: 20 } })
         : await sendRuntimeDataRequest(globalRoot, { operation: 'read_today_roadmaps', input: { roots, offset, limit: 20 } });
-      const page = result as { items?: Array<{ root: string; revision: string; unavailable?: boolean }>; nextOffset?: number | null; learningRevision?: string };
+      const page = result as { items?: Array<{ root: string; revision: string; securityRevision?: string; unavailable?: boolean }>; nextOffset?: number | null; learningRevision?: string };
       if (offset === 0) learningRevision = page.learningRevision || '';
       if (!Array.isArray(page.items)) return null;
       items.push(...page.items);
@@ -229,8 +229,9 @@ export async function readDatabaseTodaySourceRevision(
     }
     if (items.some(item => item.unavailable)) return null;
     const byPath = new Map(items.map(item => [String(item.root), String(item.revision || '')]));
+    const securityByPath = new Map(items.map(item => [String(item.root), String(item.securityRevision || '')]));
     if (projects.some(project => !byPath.has(project.path))) return null;
-    return todaySourceRevision(projects, byPath, learningRevision);
+    return todaySourceRevision(projects, byPath, learningRevision, securityByPath);
   } catch {
     return null;
   }
@@ -242,6 +243,7 @@ function priorityRank(priority: string): number {
 
 function shadowScore(project: ProjectPortfolioSummary): number {
   let score = 0;
+  if (Number(project.security?.openCriticalHigh || 0) > 0) score += 130;
   if (project.failedNodes > 0) score += 100;
   if (project.globalPriority === 'P0') score += 80;
   if (project.globalPriority === 'P1') score += 60;
@@ -253,6 +255,9 @@ function shadowScore(project: ProjectPortfolioSummary): number {
 }
 
 function recommendationReason(project: ProjectPortfolioSummary): { reason: string; evidence: string[] } {
+  if (Number(project.security?.openCriticalHigh || 0) > 0) {
+    return { reason: '先处理高危安全风险，避免风险继续影响项目。', evidence: [`高危安全告警 ${project.security.openCriticalHigh} 个`] };
+  }
   if (!project.recommendedNodeId && project.blockedNodes) return { reason: project.globalNextAction, evidence: (project.blockedActions || []).map(action => action.reason) };
   if (project.failedNodes > 0) {
     return { reason: '先处理失败环节，避免它继续阻塞项目推进。', evidence: [`失败环节 ${project.failedNodes} 个`] };
@@ -291,15 +296,16 @@ export function buildShadowDecision(
   const decisionId = stableHash(`${SHADOW_ALGORITHM_VERSION}:${now.toISOString().slice(0, 10)}:${sourceRevision}`);
   const recommendations = sorted.map((project, index) => {
     const explanation = recommendationReason(project);
+    const securityRisk = Number(project.security?.openCriticalHigh || 0) > 0;
     return {
       id: stableHash(`${decisionId}:${project.path}`),
       rank: index + 1,
       projectPath: project.path,
       projectName: project.name,
-      nodeId: project.recommendedNodeId,
-      title: project.recommendedNodeTitle || project.globalNextAction || `打开 ${project.name}`,
+      nodeId: securityRisk ? '' : project.recommendedNodeId,
+      title: securityRisk ? project.globalNextAction : project.recommendedNodeTitle || project.globalNextAction || `打开 ${project.name}`,
       reason: explanation.reason,
-      action: project.recommendedNodeId ? 'continue_step' as const : 'open_project' as const,
+      action: !securityRisk && project.recommendedNodeId ? 'continue_step' as const : 'open_project' as const,
       evidence: explanation.evidence,
       score: shadowScore(project),
       blockedActions: project.blockedActions || []
@@ -555,6 +561,8 @@ async function buildDatabaseShadowDecision(options: ShadowCycleOptions): Promise
   });
   const roadmaps = new Map<string, RoadmapNodeLike[]>();
   const roadmapRevisions = new Map<string, string>();
+  const securityRevisions = new Map<string, string>();
+  const securitySignals = new Map<string, ProjectPortfolioSummary['security']>();
   const unavailableRoots: string[] = [];
   const roots = projects.map(project => project.path);
   let offset = 0;
@@ -564,7 +572,7 @@ async function buildDatabaseShadowDecision(options: ShadowCycleOptions): Promise
       ? await options.operation({ operation: 'read_shadow_decision_inputs', input: { roots, offset, limit: 20 } })
       : await sendRuntimeDataRequest(globalRoot, { operation: 'read_shadow_decision_inputs', input: { roots, offset, limit: 20 } });
     const page = result as {
-      items?: Array<{ root?: string; nodes?: RoadmapNodeLike[]; revision?: string; unavailable?: boolean; invalid?: boolean }>;
+      items?: Array<{ root?: string; nodes?: RoadmapNodeLike[]; revision?: string; securityRevision?: string; security?: ProjectPortfolioSummary['security']; unavailable?: boolean; invalid?: boolean }>;
       nextOffset?: number | null;
       learning?: TodayLearningInput;
     };
@@ -576,6 +584,8 @@ async function buildDatabaseShadowDecision(options: ShadowCycleOptions): Promise
       if (item.unavailable) unavailableRoots.push(root);
       else roadmaps.set(root, normalizeRoadmapNodes(item.nodes));
       if (item.revision) roadmapRevisions.set(root, item.revision);
+      if (item.securityRevision) securityRevisions.set(root, item.securityRevision);
+      if (item.security) securitySignals.set(root, item.security);
     }
     if (page.nextOffset === null || page.nextOffset === undefined) break;
     if (!Number.isSafeInteger(page.nextOffset) || page.nextOffset <= offset) throw new Error('shadow_decision_inputs_invalid');
@@ -599,8 +609,9 @@ async function buildDatabaseShadowDecision(options: ShadowCycleOptions): Promise
     }
   }));
   if (projects.some(project => !roadmaps.has(project.path))) throw new Error('shadow_decision_inputs_incomplete');
-  const sourceRevision = todaySourceRevision(projects, new Map([...roadmaps].map(([root, nodes]) => [root, roadmapRevisions.get(root) || todayRoadmapRevision(nodes)])), learning?.revision);
-  const portfolio = buildProjectPortfolioSummaries(projects, { coreOnly: true, roadmapNodesByProjectPath: roadmaps });
+  const sourceRevision = todaySourceRevision(projects, new Map([...roadmaps].map(([root, nodes]) => [root, roadmapRevisions.get(root) || todayRoadmapRevision(nodes)])), learning?.revision, securityRevisions);
+  const externalSignalsByProjectPath = new Map([...securitySignals].map(([root, security]) => [root, { security }])) as unknown as NonNullable<Parameters<typeof buildProjectPortfolioSummaries>[1]>['externalSignalsByProjectPath'];
+  const portfolio = buildProjectPortfolioSummaries(projects, { coreOnly: true, roadmapNodesByProjectPath: roadmaps, externalSignalsByProjectPath });
   return {
     ...buildShadowDecision(projects, portfolio, sourceRevision, options.now || new Date()),
     projectRevision: buildProjectMetadataRevision(projects),

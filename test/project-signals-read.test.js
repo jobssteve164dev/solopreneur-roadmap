@@ -57,6 +57,31 @@ test('project signals tool reads another project raw caches without display filt
   assert.equal(f.store.rows('SELECT COUNT(*) AS n FROM events')[0].n, before);
 });
 
+test('project signals exposes the persisted security remediation ledger', async t => {
+  const f = await fixture(t);
+  const project = f.projects[1];
+  const ledger = {
+    schemaVersion: 1,
+    batchId: 'batch-7',
+    fingerprint: 'fingerprint-7',
+    status: 'awaiting_merge',
+    alertIds: ['owner/beta/dependabot/7'],
+    resultBranch: 'solomap/security/result-7',
+    resultRevision: 'abc123',
+    updatedAt: '2026-11-30T00:00:00.000Z'
+  };
+  await f.store.writeAnalysisState(f.projectIds.get(project.path), {
+    namespace: 'security-remediation', key: 'current', expectedRevision: 0,
+    value: ledger, idempotencyKey: 'security-remediation-ledger'
+  });
+  const result = await f.call({ project: 'Beta', kind: 'securityRemediation' });
+  assert.equal(result.status, 'saved');
+  assert.equal(result.syncedAt, ledger.updatedAt);
+  const content = JSON.parse(result.content);
+  assert.deepEqual(content.current, ledger);
+  assert.deepEqual(content.history.map(item => item.value), [ledger]);
+});
+
 test('project signals pages preserve the original revision across refreshes and reject changed scope', async t => {
   const f = await fixture(t);
   const beta = f.projects[1];

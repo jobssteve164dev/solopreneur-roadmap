@@ -11713,6 +11713,11 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
 
     function securitySignalText(security) {
       if (!security || !security.available) return '';
+      const remediation = security.remediation || {};
+      if (remediation.status === 'manual_running') return currentLanguage === 'zh' ? '手动整改进行中' : 'Manual fix in progress';
+      if (remediation.status === 'running') return currentLanguage === 'zh' ? '正在自动整改' : 'Automatic fix in progress';
+      if (remediation.status === 'awaiting_merge') return currentLanguage === 'zh' ? '本地修复待合入' : 'Local fix ready to merge';
+      if (remediation.status === 'rechecking') return currentLanguage === 'zh' ? '正在复查安全告警' : 'Rechecking security alerts';
       if (Number(security.openCriticalHigh || 0) > 0) return t('securitySignalRisk') + ' ' + Number(security.openCriticalHigh || 0);
       if (security.status === 'healthy') return t('securitySignalHealthy');
       return '';
@@ -11820,9 +11825,17 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
       ].join('\\n');
     }
 
+    function securityActionRemediation(security) {
+      const current = security && security.remediation || {};
+      const candidate = security && security.remediationCandidate || {};
+      return candidate.batchId && candidate.batchId !== current.batchId ? candidate : (current.batchId ? current : candidate);
+    }
+
     function buildSecurityActionPrompt(project) {
       const security = project && project.security ? project.security : {};
-      const alerts = [...(security.alerts || []), ...(security.lastKnownHigh || [])];
+      const remediation = securityActionRemediation(security);
+      const alerts = [...(security.alerts || []), ...(security.lastKnownHigh || [])]
+        .filter(alert => (!alert.state || String(alert.state).toLowerCase() === 'open') && ['critical', 'high'].includes(String(alert.severity || '').toLowerCase()));
       const alertSummary = alerts.length
         ? alerts.map((alert, index) => (index + 1) + '. ' + (alert.title || alert.source || 'Security alert') + ' · ' + (alert.source || 'Security') + ' · ' + (alert.severity || 'unknown') + (alert.url ? '\\n' + alert.url : '')).join('\\n')
         : (currentLanguage === 'zh' ? '当前没有保留下来的风险明细，请重新读取 GitHub security alerts。' : 'No security alert details are preserved. Re-read GitHub security alerts.');
@@ -11831,15 +11844,17 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
           '请处理这个项目当前的高危安全风险。',
           '风险项：',
           alertSummary,
+          remediation.resultBranch ? '已有本地修复分支：' + remediation.resultBranch + '。请先检查并接管这份结果，避免重复修改。' : '',
           '要求：先确认风险是否仍然存在，定位真实依赖、代码扫描或配置根因；做必要的最小修改并运行相关验证。不要只忽略告警，不要把修复留给下一轮。'
-        ].join('\\n');
+        ].filter(Boolean).join('\\n');
       }
       return [
         'Fix the current high-priority security risks in this project.',
         'Alerts:',
         alertSummary,
+        remediation.resultBranch ? 'Existing local fix branch: ' + remediation.resultBranch + '. Inspect and take over this result before making duplicate changes.' : '',
         'Requirements: confirm the risks are still real, identify the dependency, code scanning, or configuration root cause, make the smallest necessary fix, and run the relevant verification. Do not only dismiss alerts, and do not leave the fix for another run.'
-      ].join('\\n');
+      ].filter(Boolean).join('\\n');
     }
 
     function buildPullRequestReviewPrompt(project, pullRequest) {
@@ -12251,6 +12266,7 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
       const pullRequestOpenCount = Math.max(Number(pullRequests && pullRequests.open || 0), pullRequestItems.length);
       const securityRiskCount = security && security.stale ? 0 : Math.max(Number(security && security.openCriticalHigh || 0), securityAlerts.length);
       const hasSecurityRisk = securityRiskCount > 0;
+      const remediation = securityActionRemediation(security);
       const hasOpenPullRequests = pullRequestOpenCount > 0;
       if ((!delivery || (!delivery.available && !delivery.loading && !delivery.message)) && (!pullRequests || (!pullRequests.available && !pullRequests.loading && !pullRequests.message)) && !security && !hasFoundationGap) {
         return '';
@@ -12283,6 +12299,14 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
       let miniStatusText = '';
       if (security && security.loading) {
         miniStatusText = t('issueLoading');
+      } else if (remediation && remediation.status === 'running') {
+        miniStatusText = currentLanguage === 'zh' ? '正在自动整改' : 'Automatic fix in progress';
+      } else if (remediation && remediation.status === 'manual_running') {
+        miniStatusText = currentLanguage === 'zh' ? '手动整改进行中' : 'Manual fix in progress';
+      } else if (remediation && remediation.status === 'awaiting_merge') {
+        miniStatusText = currentLanguage === 'zh' ? '本地修复待合入' : 'Local fix ready to merge';
+      } else if (remediation && remediation.status === 'rechecking') {
+        miniStatusText = currentLanguage === 'zh' ? '正在复查' : 'Rechecking';
       } else if (hasSecurityRisk) {
         miniStatusText = t('securitySignalRisk') + ' ' + securityRiskCount;
       } else if (delivery && delivery.loading) {
@@ -12347,6 +12371,23 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
           + '<span class="portfolio-issue-sub">' + escapeHtml(t('foundationMissing')) + '</span>'
           + '</span>'
           + '</div>').join('')
+        : '';
+      const remediationStatusText = !remediation ? ''
+        : remediation.status === 'pending' && remediation.waitingReason === 'automatic_budget_cooldown'
+          ? (currentLanguage === 'zh' ? '今日自动整改已运行，可随时手动处理' : 'Automatic remediation ran today; you can fix this manually now')
+          : remediation.status === 'pending' ? (currentLanguage === 'zh' ? '等待项目空闲后自动整改' : 'Waiting for the project to become idle')
+          : remediation.status === 'running' ? (currentLanguage === 'zh' ? '正在隔离环境中自动整改' : 'Fixing in an isolated workspace')
+            : remediation.status === 'manual_running' ? (currentLanguage === 'zh' ? '手动整改已接管本批告警' : 'Manual remediation has taken over this alert batch')
+            : remediation.status === 'awaiting_merge' ? (currentLanguage === 'zh' ? '本地修复已完成；按现有流程合入后会自动复查' : 'Local fix is ready; alerts will be rechecked after your normal merge')
+              : remediation.status === 'rechecking' ? (currentLanguage === 'zh' ? '已检测到合入，正在复查 GitHub 告警' : 'Merge detected; rechecking GitHub alerts')
+                : remediation.status === 'completed' ? (currentLanguage === 'zh' ? '复查完成，本批告警已消除' : 'Recheck complete; this alert batch is resolved')
+                  : remediation.status === 'blocked' ? (currentLanguage === 'zh' ? '自动整改未能完成，可手动接管' : 'Automatic fix needs manual takeover')
+                    : '';
+      const remediationRows = remediationStatusText
+        ? '<div class="portfolio-delivery-row"><span class="portfolio-issue-main">'
+          + '<span class="portfolio-issue-name">' + escapeHtml(remediationStatusText) + '</span>'
+          + (remediation.resultBranch ? '<span class="portfolio-issue-sub">' + escapeHtml(remediation.resultBranch) + '</span>' : '')
+          + '</span></div>'
         : '';
 
       return '<div class="portfolio-delivery-panel is-expanded ' + (hasActionRisk ? 'is-failed' : 'is-healthy') + '" data-delivery-action-panel>'
@@ -12427,6 +12468,12 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
               : '')
             + '</div>'
             + '<div class="portfolio-delivery-list security-risk-list">' + securityRows + '</div>'
+            + '</div>'
+          : '')
+        + (remediationRows
+          ? '<div class="delivery-runs-section">'
+            + '<div class="delivery-section-title">' + escapeHtml(currentLanguage === 'zh' ? '安全整改进度' : 'Security remediation') + '</div>'
+            + '<div class="portfolio-delivery-list">' + remediationRows + '</div>'
             + '</div>'
           : '')
         + (foundationRows
@@ -12866,6 +12913,7 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
           const targetId = projectSoloTargetId(projectPath);
           const agentCli = projectConversationAgentSelections[targetId] || getEffectiveSettingCliPath() || 'agy';
           const model = getTargetModelValue(targetId, agentCli);
+          const remediation = securityActionRemediation(project.security);
           projectConversationModes[projectPath] = 'solo';
           SoloMapWebview.postAcknowledgedMessage(message => vscode.postMessage(message), {
             command: 'conversation.runSolo',
@@ -12873,6 +12921,12 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
             launchActionId,
             projectPath,
             userMessage: buildSecurityActionPrompt(project),
+            securityRemediationBatchId: String(remediation.batchId || ''),
+            securityRemediationFingerprint: String(remediation.fingerprint || ''),
+            securityRemediationRepo: String(project.security && project.security.repo || ''),
+            securityRemediationAlertIds: (project.security && project.security.alerts || [])
+              .filter(alert => ['high', 'critical'].includes(String(alert.severity || '').toLowerCase()) && String(alert.state || '').toLowerCase() === 'open')
+              .map(alert => String(alert.alertId || '')).filter(Boolean),
             agentCli,
             model,
             supplementFiles: []

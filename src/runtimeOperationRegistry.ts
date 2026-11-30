@@ -110,7 +110,7 @@ const backgroundQueries = [
   'read_growth_report_projection', 'read_growth_snapshot_cleanup_manifest_page',
   'read_growth_snapshot_cleanup_plan', 'read_learning_overview', 'read_learning_source_revision',
   'read_legacy_intelligence_operation', 'read_project_analysis_source', 'read_project_impact_runs',
-  'read_project_investment_runs', 'read_project_reusable_source_count', 'read_project_run_indexes',
+  'read_project_active_run_count', 'read_project_investment_runs', 'read_project_reusable_source_count', 'read_project_run_indexes',
   'read_registered_report_sources', 'read_report_source_revision', 'read_report_versions', 'wait_sidebar_core_projection_revision',
   'migration_overview', 'migration_status', 'read_recycling_plan',
   'read_rsi_cycles', 'read_run_digests', 'read_run_index_health', 'read_run_settlements', 'read_shadow_decision_inputs', 'read_today_roadmaps',

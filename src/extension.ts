@@ -193,6 +193,8 @@ import { buildAgentDatabaseInstructions, codexDatabaseProfileName } from './agen
 import { confirmProjectSourceMutation, projectSourceMutationSettledError, runtimeProjectMcpSource, type ProjectSourceSnapshot, type ProjectSourceStatus } from './runtimeDataOperations';
 import { readRuntimeState, refreshShadowRuntimeState, registerRuntimeDatabaseAuthority, runtimeDatabaseAuthorityRegistered } from './autonomousRuntime';
 import { sendRuntimeControlCommand, sendRuntimeDataRequest } from './autonomousRuntimeControl';
+import { claimManualSecurityRemediationLedger, type SecurityRemediationState } from './securityRemediationRuntime';
+import { stopIsolatedSecurityRemediation } from './securityRemediationExecutor';
 import { disableAutonomousRuntimeService, enableAutonomousRuntime, ensureAutonomousRuntimeService, isAutonomousRuntimeDisabled, isRuntimeServiceManagerAvailable, registeredAutonomousRuntimeDataRoot } from './autonomousRuntimeService';
 import { IntelligenceConversationStore } from './intelligenceChat';
 import { buildIntelligenceProjectContext, IntelligenceReadToolSource, readIntelligenceCurrentSteps } from './intelligenceReadTools';
@@ -1866,6 +1868,12 @@ async function handleSharedWebviewAction(
     },
     'conversation.runSolo': async (request) => {
       const workspaceRoot = String(request.projectPath || activeProjectRoot || getSelectedProjectPath(context) || '');
+      const securityRemediationBatchId = String(request.securityRemediationBatchId || '');
+      const securityRemediationFingerprint = String(request.securityRemediationFingerprint || '');
+      const securityRemediationRepo = String(request.securityRemediationRepo || '');
+      const securityRemediationAlertIds = Array.isArray(request.securityRemediationAlertIds)
+        ? request.securityRemediationAlertIds.map(String).filter((value: string) => value && value.length <= 512).slice(0, 200)
+        : [];
       const launchActionId = String(request.launchActionId || '');
       const launchActionKey = launchActionId ? `${workspaceRoot}\0${launchActionId}` : '';
       const launchInputHash = crypto.createHash('sha256').update(JSON.stringify({
@@ -1873,7 +1881,11 @@ async function handleSharedWebviewAction(
         userMessage: String(request.userMessage || ''),
         agentCli: String(request.agentCli || ''),
         model: String(request.model || ''),
-        supplementFiles: normalizeSupplementFiles(request.supplementFiles)
+        supplementFiles: normalizeSupplementFiles(request.supplementFiles),
+        securityRemediationBatchId,
+        securityRemediationFingerprint,
+        securityRemediationRepo,
+        securityRemediationAlertIds
       })).digest('hex');
       const execute = async () => {
         const launchSnapshot = captureRegisteredConversationLaunchSnapshot(context, workspaceRoot);
@@ -1884,11 +1896,15 @@ async function handleSharedWebviewAction(
           prepareRuntime: async snapshot => {
             const target = await observeLocalDiagnosticStage('conversation.runSolo.project', () => captureRegisteredConversationLaunchTarget(context, workspaceRoot, snapshot, true));
             if (!target) throw new Error('conversation_launch_target_unavailable');
+            if (securityRemediationBatchId) {
+              target.launchIntentId = `ui-action:${crypto.createHash('sha256').update(launchActionKey).digest('hex')}`;
+              await claimManualSecurityRemediation(target.globalDataPath || normalizeSolomapGlobalPath(workspaceRoot, snapshot.settings.globalDataPath), workspaceRoot, securityRemediationBatchId, securityRemediationFingerprint, securityRemediationAlertIds, securityRemediationRepo, launchActionId, target.launchIntentId);
+            }
             return target;
           },
           execute: async ({ target: launchTarget }) => {
           if (launchActionId) {
-            launchTarget.launchIntentId = `ui-action:${crypto.createHash('sha256').update(launchActionKey).digest('hex')}`;
+            launchTarget.launchIntentId ||= `ui-action:${crypto.createHash('sha256').update(launchActionKey).digest('hex')}`;
             launchTarget.launchActionInputHash = launchInputHash;
           }
             return handleRunSoloConversation(
@@ -1900,7 +1916,7 @@ async function handleSharedWebviewAction(
               '',
               true,
               launchTarget,
-              {},
+              securityRemediationBatchId ? { securityRemediationBatchId, securityRemediationFingerprint } : {},
               async () => {
                 if (launchActionId) await respond({ command: 'conversationActionDurable', action: 'runSolo', projectPath: workspaceRoot, launchActionId });
               }
@@ -2831,6 +2847,11 @@ async function handleSharedWebviewAction(
         }
       }
       await respond({ command: 'projectMetadataSaved', projectPath, effectiveProjectPath, requestId });
+      if (request.securityRemediationEnabled !== undefined || request.securityRemediationThreshold !== undefined) {
+        void sendRuntimeControlCommand(root, 'refresh').catch(error => {
+          recordLocalDiagnosticError(root, 'project.security-remediation-refresh', error);
+        });
+      }
       if (effectiveProjectPath !== projectPath) {
         try {
           await refreshProjectAutonomyAuthorizations(context, root, getProjects(context));
@@ -9831,6 +9852,52 @@ async function handleGenerateTimePlan(context: vscode.ExtensionContext, requirem
 async function readStoredNativeSessionId(workspaceRoot: string, nodeId: string, agentCli: string, globalDataPath: string): Promise<string> {
   const session = await sendRuntimeDataRequest<{ sessionId: string } | null>(globalDataPath, { operation: 'read_recent_run_session', input: { root: workspaceRoot, nodeId, provider: getAgentProvider(agentCli) } });
   return session?.sessionId || '';
+}
+
+async function claimManualSecurityRemediation(globalDataPath: string, projectPath: string, batchId: string, fingerprint: string, alertIds: string[], repo: string, manualClaimId: string, manualRunIntentId: string): Promise<void> {
+  const [existing, observed] = await Promise.all([
+    sendRuntimeDataRequest<{ revision: number; value: SecurityRemediationState | null }>(globalDataPath, {
+      operation: 'read_analysis_state', input: { root: projectPath, namespace: 'security-remediation', key: 'current' }
+    }),
+    sendRuntimeDataRequest<{ value: unknown }>(globalDataPath, {
+      operation: 'read_analysis_state', input: { root: projectPath, namespace: 'external', key: 'security' }
+    })
+  ]);
+  const envelope = observed.value && typeof observed.value === 'object' ? observed.value as Record<string, unknown> : {};
+  const cache = envelope.cache && typeof envelope.cache === 'object' ? envelope.cache as Record<string, unknown> : envelope;
+  const remediation = cache.remediation && typeof cache.remediation === 'object' ? cache.remediation as Record<string, unknown> : {};
+  const alerts = Array.isArray(cache.alerts) ? cache.alerts as Array<Record<string, unknown>> : [];
+  const sameLedger = existing.value?.batchId === batchId ? existing.value : null;
+  const effectiveRepo = sameLedger?.repo || String(cache.repo || '');
+  const effectiveFingerprint = sameLedger?.fingerprint || String(remediation.fingerprint || '');
+  const effectiveAlertIds = sameLedger?.alertIds || alerts
+    .filter(alert => ['critical', 'high'].includes(String(alert.severity || '').toLowerCase()) && String(alert.state || '').toLowerCase() === 'open')
+    .map(alert => String(alert.alertId || '')).filter(Boolean);
+  if ((!sameLedger && (String(remediation.batchId || '') !== batchId || String(remediation.fingerprint || '') !== fingerprint))
+    || (repo && repo !== effectiveRepo) || !effectiveRepo || !effectiveFingerprint || !effectiveAlertIds.length) {
+    throw new Error('security_remediation_manual_claim_observation_changed');
+  }
+  const baseRevision = await sendRuntimeDataRequest<string>(globalDataPath, {
+    operation: 'compute_workspace_git_head', input: { root: projectPath }
+  });
+  await claimManualSecurityRemediationLedger({ batchId, fingerprint: effectiveFingerprint, alertIds: effectiveAlertIds, baseRevision, repo: effectiveRepo, manualClaimId, manualRunIntentId,
+    now: () => new Date().toISOString(),
+    read: () => sendRuntimeDataRequest(globalDataPath, {
+      operation: 'read_analysis_state', input: { root: projectPath, namespace: 'security-remediation', key: 'current' }
+    }),
+    write: (expectedRevision, value) => sendRuntimeDataRequest(globalDataPath, {
+        operation: 'write_analysis_state',
+        input: {
+          root: projectPath,
+          namespace: 'security-remediation',
+          key: 'current',
+          expectedRevision,
+          value,
+          idempotencyKey: `security-remediation-manual:${batchId}:${manualClaimId}:${expectedRevision}`
+        }
+      })
+  });
+  await stopIsolatedSecurityRemediation({ projectPath, globalDataPath, batchId });
 }
 
 async function handleRunSoloConversation(context: vscode.ExtensionContext, userMessage: string, selectedAgentCli = '', selectedModel = '', supplementFiles: string[] = [], occurrenceId = '', interactiveConversation = true, target?: AgentLaunchTarget, runMetadata: Record<string, unknown> = {}, onPrepared?: () => void | Promise<void>): Promise<number> {

@@ -3,7 +3,7 @@ import * as crypto from 'crypto';
 import type { UnifiedDataStore } from './db/unifiedDataStore';
 import type { ProjectRegistrySnapshot } from './projectRegistry';
 
-export const projectSignalKinds = ['issues', 'pullRequests', 'delivery', 'security'] as const;
+export const projectSignalKinds = ['issues', 'pullRequests', 'delivery', 'security', 'securityRemediation'] as const;
 
 // Keep pages below the Pi tool-output boundary even after JSON escaping.
 const pageCharacters = 4000;
@@ -64,25 +64,32 @@ export function readProjectSignals(store: UnifiedDataStore, input: Record<string
         || !Number.isSafeInteger(cursor.revision) || cursor.revision < 1 || !Number.isSafeInteger(cursor.offset) || cursor.offset < 1) throw new Error();
     } catch { throw new Error('invalid_project_signal_cursor'); }
   }
-  const state = project.projectId ? store.readAnalysisState(project.projectId, 'external', kind) : { objectId: null, revision: 0, value: null };
+  const namespace = kind === 'securityRemediation' ? 'security-remediation' : 'external';
+  const key = kind === 'securityRemediation' ? 'current' : kind;
+  const state = project.projectId ? store.readAnalysisState(project.projectId, namespace, key) : { objectId: null, revision: 0, value: null };
   if (cursor && cursor.ref !== state.objectId) throw new Error('invalid_project_signal_cursor');
   if (!state.objectId) return { projectId: project.projectId, kind, status: 'not_synced', objectId: null, revision: 0, syncedAt: null, content: null, cursor: null };
   let value = state.value;
   if (cursor) {
     const metadata = store.readMetadata(cursor.ref, cursor.revision);
-    if (metadata.kind !== 'setting' || metadata.projectId !== project.projectId || metadata.data.namespace !== 'analysis:external'
-      || metadata.data.key !== kind || metadata.data.owner_scope !== project.projectId) throw new Error('project_scope_denied');
+    if (metadata.kind !== 'setting' || metadata.projectId !== project.projectId || metadata.data.namespace !== `analysis:${namespace}`
+      || metadata.data.key !== key || metadata.data.owner_scope !== project.projectId) throw new Error('project_scope_denied');
     value = JSON.parse(String(store.read(cursor.ref, cursor.revision).data.content));
   }
   if (!value || typeof value !== 'object') throw new Error('project_signal_cache_invalid');
   const envelope = value as Record<string, unknown>;
-  const cache = Object.prototype.hasOwnProperty.call(envelope, 'cache') ? envelope.cache : value;
+  let cache = kind !== 'securityRemediation' && Object.prototype.hasOwnProperty.call(envelope, 'cache') ? envelope.cache : value;
   if (!cache || typeof cache !== 'object') throw new Error('project_signal_cache_invalid');
+  const revision = cursor?.revision || state.revision;
+  if (kind === 'securityRemediation') {
+    const history = store.readAnalysisStateHistory(String(state.objectId), revision, 50);
+    cache = { current: value, history };
+  }
   const content = JSON.stringify(cache);
   const offset = cursor?.offset || 0;
   const { end, ...page } = pageContent(content, offset);
-  const revision = cursor?.revision || state.revision;
-  const syncedAt = (cache as Record<string, unknown>).syncedAt;
+  const currentValue = kind === 'securityRemediation' ? value as Record<string, unknown> : cache as Record<string, unknown>;
+  const syncedAt = currentValue.syncedAt || currentValue.updatedAt;
   return { projectId: project.projectId, kind, status: 'saved', objectId: state.objectId, revision,
     syncedAt: typeof syncedAt === 'string' && syncedAt.length < 100 && Number.isFinite(Date.parse(syncedAt)) ? syncedAt : null, ...page,
     cursor: end < content.length ? Buffer.from(JSON.stringify({ projectId: project.projectId, kind, ref: state.objectId, revision, offset: end })).toString('base64url') : null };

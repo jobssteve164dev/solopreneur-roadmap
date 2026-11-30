@@ -127,7 +127,13 @@ export class SidebarProjectLoader {
         ...(force ? {} : { supersedesKey: `project-signal:${kind}:${projectPath}` })
       }
     );
-    return result.value === null ? undefined : result.value;
+    if (result.value === null) return undefined;
+    if (kind !== 'security' || !result.value) return result.value;
+    const remediation = await sendRuntimeDataRequest<{ value: any }>(dataRoot, {
+      operation: 'read_analysis_state',
+      input: { root: projectPath, namespace: 'security-remediation', key: 'current' }
+    }).then(state => state.value, () => null);
+    return remediation ? { ...result.value, remediation } : result.value;
   }
 
   private orderedProjects(projects: SolopreneurProject[], selectedProjectPath: string): SolopreneurProject[] {

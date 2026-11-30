@@ -174,6 +174,12 @@ export interface ProjectSecurityAlert {
   severity: string;
   state: string;
   url: string;
+  packageName?: string;
+  manifestPath?: string;
+  vulnerableVersionRange?: string;
+  firstPatchedVersion?: string;
+  ruleId?: string;
+  location?: { path: string; startLine?: number; endLine?: number };
 }
 
 export interface ProjectSecuritySummary {
@@ -188,6 +194,7 @@ export interface ProjectSecuritySummary {
   alerts: ProjectSecurityAlert[];
   lastKnownHigh?: ProjectSecurityAlert[];
   message: string;
+  remediationCandidate?: { threshold: number; batchId: string; fingerprint: string };
 }
 
 export interface DeliveryCacheFile {
@@ -382,7 +389,17 @@ function parseSecurityAlert(raw: any): ProjectSecurityAlert {
     title: String(raw?.title || ''),
     severity: normalizeSecuritySeverity(raw?.severity || ''),
     state: String(raw?.state || 'open').toLowerCase(),
-    url: String(raw?.url || '')
+    url: String(raw?.url || ''),
+    ...(raw?.packageName ? { packageName: String(raw.packageName) } : {}),
+    ...(raw?.manifestPath ? { manifestPath: String(raw.manifestPath) } : {}),
+    ...(raw?.vulnerableVersionRange ? { vulnerableVersionRange: String(raw.vulnerableVersionRange) } : {}),
+    ...(raw?.firstPatchedVersion ? { firstPatchedVersion: String(raw.firstPatchedVersion) } : {}),
+    ...(raw?.ruleId ? { ruleId: String(raw.ruleId) } : {}),
+    ...(raw?.location?.path ? { location: {
+      path: String(raw.location.path),
+      ...(Number.isSafeInteger(raw.location.startLine) ? { startLine: Number(raw.location.startLine) } : {}),
+      ...(Number.isSafeInteger(raw.location.endLine) ? { endLine: Number(raw.location.endLine) } : {})
+    } } : {})
   };
 }
 
@@ -450,6 +467,24 @@ export function summarizePullRequestItems(repo: string, items: ProjectPullReques
 export function summarizeSecurityCache(repo: string, cache: SecurityCacheFile, stale = false): ProjectSecuritySummary {
   const openAlerts = (cache.alerts || []).filter((alert) => !alert.state || alert.state === 'open');
   const priorityAlerts = openAlerts.filter((alert) => ['critical', 'high'].includes(alert.severity));
+  const visibleAlerts = new Map<string, ProjectSecurityAlert>();
+  const visibleAlertKey = (alert: ProjectSecurityAlert) => alert.alertId || JSON.stringify([
+    alert.source,
+    alert.title,
+    alert.severity,
+    alert.url,
+    alert.packageName,
+    alert.manifestPath,
+    alert.ruleId,
+    alert.location
+  ]);
+  for (const alert of [
+    ...priorityAlerts,
+    ...(cache.lastKnownHigh || []).filter((alert) => !alert.state || alert.state === 'open'),
+    ...openAlerts.filter((alert) => !['critical', 'high'].includes(alert.severity))
+  ]) {
+    visibleAlerts.set(visibleAlertKey(alert), alert);
+  }
   return {
     available: true,
     loading: false,
@@ -460,7 +495,8 @@ export function summarizeSecurityCache(repo: string, cache: SecurityCacheFile, s
     openTotal: stale ? 0 : openAlerts.length,
     status: stale ? 'unknown' : priorityAlerts.length > 0 ? 'risk' : cache.complete === true ? 'healthy' : 'unknown',
     lastKnownHigh: cache.lastKnownHigh || [],
-    alerts: priorityAlerts.concat(openAlerts.filter((alert) => !['critical', 'high'].includes(alert.severity))),
+    alerts: [...visibleAlerts.values()],
+    ...(cache.remediation ? { remediationCandidate: cache.remediation } : {}),
     message: stale ? 'Showing last synced security signals' : cache.message
   };
 }
@@ -828,7 +864,11 @@ function parseDependabotAlert(raw: any): ProjectSecurityAlert {
     title: String(advisory?.summary || packageName),
     severity: normalizeSecuritySeverity(advisory?.severity || raw?.severity || ''),
     state: String(raw?.state || 'open').toLowerCase(),
-    url: String(raw?.html_url || raw?.url || '')
+    url: String(raw?.html_url || raw?.url || ''),
+    packageName,
+    ...(dependency?.manifest_path ? { manifestPath: String(dependency.manifest_path) } : {}),
+    ...(raw?.security_vulnerability?.vulnerable_version_range ? { vulnerableVersionRange: String(raw.security_vulnerability.vulnerable_version_range) } : {}),
+    ...(raw?.security_vulnerability?.first_patched_version?.identifier ? { firstPatchedVersion: String(raw.security_vulnerability.first_patched_version.identifier) } : {})
   };
 }
 
@@ -839,14 +879,20 @@ function parseCodeScanningAlert(raw: any): ProjectSecurityAlert {
     title: String(rule?.description || rule?.name || rule?.id || 'Code scanning alert'),
     severity: normalizeSecuritySeverity(rule?.security_severity_level || ''),
     state: String(raw?.state || 'open').toLowerCase(),
-    url: String(raw?.html_url || raw?.url || '')
+    url: String(raw?.html_url || raw?.url || ''),
+    ...(rule?.id ? { ruleId: String(rule.id) } : {}),
+    ...(raw?.most_recent_instance?.location?.path ? { location: {
+      path: String(raw.most_recent_instance.location.path),
+      ...(Number.isSafeInteger(raw.most_recent_instance.location.start_line) ? { startLine: Number(raw.most_recent_instance.location.start_line) } : {}),
+      ...(Number.isSafeInteger(raw.most_recent_instance.location.end_line) ? { endLine: Number(raw.most_recent_instance.location.end_line) } : {})
+    } } : {})
   };
 }
 
 async function readSecurityAlertPages(ghPath: string, repo: string, endpoint: string, parse: (value: unknown) => ProjectSecurityAlert) {
   const byId = new Map<string, ProjectSecurityAlert>();
   const url = `/repos/${repo}/${endpoint}/alerts?state=open&per_page=100`;
-  const result = await runProcessAsync(ghPath, ['api', url, '--paginate', '--jq', '.[] | {number,state,html_url,security_advisory:{severity:.security_advisory.severity,summary:.security_advisory.summary},rule:{security_severity_level:.rule.security_severity_level,description:.rule.description},tool:{name:.tool.name}} | @json'], 6500, true);
+  const result = await runProcessAsync(ghPath, ['api', url, '--paginate', '--jq', '.[] | {number,state,html_url,security_advisory:{severity:.security_advisory.severity,summary:.security_advisory.summary},dependency:{package:{name:.dependency.package.name},manifest_path:.dependency.manifest_path},security_vulnerability:{vulnerable_version_range:.security_vulnerability.vulnerable_version_range,first_patched_version:{identifier:.security_vulnerability.first_patched_version.identifier}},rule:{id:.rule.id,security_severity_level:.rule.security_severity_level,description:.rule.description},tool:{name:.tool.name},most_recent_instance:{location:{path:.most_recent_instance.location.path,start_line:.most_recent_instance.location.start_line,end_line:.most_recent_instance.location.end_line}}} | @json'], 6500, true);
   let complete = result.ok;
   for (const line of result.stdout.split('\n').filter(Boolean)) {
     try {
@@ -901,8 +947,8 @@ async function readProjectSecuritySummaryAsync(projectPath: string, repo: string
   const batchId = episode?.fingerprint === fingerprint ? episode.batchId : request.requestId;
   const cache: SecurityCacheFile = {
     lastKnownHigh: retained,
-    ...(project?.securityRemediationEnabled === true && !registry?.registry.hiddenProjects.includes(projectPath)
-      && Number.isSafeInteger(threshold) && threshold > 0 && openHigh.length >= threshold
+    ...(project && !registry?.registry.hiddenProjects.includes(projectPath)
+      && Number.isSafeInteger(threshold) && threshold > 0 && openHigh.length > 0
       ? { remediation: { threshold, batchId, fingerprint } }
       : {}),
     observation: {

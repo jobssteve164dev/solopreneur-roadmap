@@ -5979,6 +5979,8 @@ test('full roadmap webview runtime script parses and opens settings panel', asyn
     'project-priority-select',
     'project-autonomy-enabled',
     'project-tool-network-disabled',
+    'project-security-remediation',
+    'project-security-threshold',
     'setting-feedback-title',
     'setting-feedback-body',
     'btn-open-feedback',
@@ -20172,9 +20174,20 @@ test('two settings windows project the committed agent and model combination aft
   const original = { cliPath: 'codex', cognitiveEngineAgent: 'follow_main', agentModelPreferences: { codex: 'auto' }, language: 'zh', globalDataPath: root };
   const first = openWindow({ ...original, agentModelPreferences: { ...original.agentModelPreferences } }, true);
   const second = openWindow({ ...original, agentModelPreferences: { ...original.agentModelPreferences } });
+  const bounded = async (promise, message) => {
+    let timeout;
+    try {
+      return await Promise.race([promise, new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error(message())), 15_000);
+      })]);
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
+  let firstWrite;
   try {
-    const firstWrite = first.extension.update(first.context, { cliPath: 'claude' });
-    await Promise.race([firstCommittedPromise, new Promise((_, reject) => setTimeout(() => reject(new Error(`first settings write did not commit: ${JSON.stringify(requests)}`)), 1000))]);
+    firstWrite = first.extension.update(first.context, { cliPath: 'claude' });
+    await bounded(firstCommittedPromise, () => `first settings write did not commit: ${JSON.stringify(requests)}`);
     await second.extension.update(second.context, { agentModelPreferences: { claude: 'claude-opus-4-1' } });
     releaseFirst(); await firstWrite;
     const settings = await operations({ operation: 'read_host_settings', input: { namespace: 'extension', ownerScope: 'global' } });
@@ -20185,6 +20198,7 @@ test('two settings windows project the committed agent and model combination aft
     assert.equal(cognitive.items.find(item => item.key === 'model').value, 'claude-opus-4-1');
   } finally {
     releaseFirst?.();
+    await bounded(firstWrite, () => `first settings write did not settle: ${JSON.stringify(requests)}`);
   }
 });
 

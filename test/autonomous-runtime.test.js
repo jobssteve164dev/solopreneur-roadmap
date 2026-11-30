@@ -129,6 +129,31 @@ test('database shadow cycle keeps authoritative roadmap candidates after legacy 
   }
 });
 
+test('database Today planning prioritizes persisted high-risk security signals', async () => {
+  const fixture = await createFixture();
+  try {
+    const project = await fixture.store.registerProject({ root: fixture.alpha });
+    const token = await fixture.store.reserveExternalRefresh(project.projectId, 'security', 'today-security');
+    await fixture.store.commitExternalRefresh(project.projectId, {
+      key: 'security', ...token, requestedAt: Date.now(),
+      cache: {
+        schemaVersion: 2, repo: 'owner/alpha', syncedAt: '2026-11-30T00:00:00.000Z', complete: true,
+        alerts: [{ alertId: 'owner/alpha/dependabot/7', source: 'Dependabot', title: 'unsafe dependency', severity: 'high', state: 'open', url: '' }]
+      }
+    });
+    const decision = await runtime.runShadowDecisionCycleFromDatabase({
+      globalDataPath: fixture.globalRoot,
+      now: new Date('2026-11-30T08:00:00.000Z'),
+      operation: fixture.operations
+    });
+    assert.equal(decision.recommendations[0].projectPath, fixture.alpha);
+    assert.equal(decision.recommendations[0].title, '修复安全风险');
+    assert.deepEqual(decision.recommendations[0].evidence, ['高危安全告警 1 个']);
+  } finally {
+    await removeFixture(fixture);
+  }
+});
+
 test('database Today planning isolates one project with an invalid roadmap', async () => {
   const fixture = await createFixture();
   try {

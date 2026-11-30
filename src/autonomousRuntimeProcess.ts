@@ -32,6 +32,7 @@ import { RuntimeExecutionScheduler, mapRuntimeWorkResult } from './runtimePriori
 import type { RuntimeExecutionDomain } from './runtimeOperationRegistry';
 import { RuntimeControlProjection, type ProjectRegistryReadInput, type ProjectRegistryReadResult } from './runtimeControlProjection';
 import type { ProjectRegistrySnapshot } from './projectRegistry';
+import { runProductionSecurityRemediationCycle } from './securityRemediationProduction';
 
 function argumentValue(name: string): string {
   const index = process.argv.indexOf(name);
@@ -662,6 +663,22 @@ async function main(): Promise<void> {
       if (result.leaseLost) {
         stopAndExit(0, 'lease_lost');
         return;
+      }
+      if (!paused) {
+        try {
+          const registry = controlProjection.readProjectRegistry({}) as ProjectRegistrySnapshot | null;
+          const hidden = new Set((registry?.registry.hiddenProjects || []).map(projectPath => path.resolve(projectPath)));
+          const config = await refreshCognitiveRuntimeConfig(databaseRoot, scheduledOperations);
+          await runProductionSecurityRemediationCycle({
+            globalDataPath: databaseRoot,
+            projects: (registry?.registry.projects || []).filter(project => !hidden.has(path.resolve(project.path))),
+            config,
+            operation: scheduledOperations,
+            onProjectError: (projectPath, error) => recordLocalDiagnosticError(globalDataPath, `autonomous-runtime.security-remediation:${crypto.createHash('sha256').update(projectPath).digest('hex').slice(0, 12)}`, classifyDiagnosticFailure(error))
+          });
+        } catch (error) {
+          recordLocalDiagnosticError(globalDataPath, 'autonomous-runtime.security-remediation', classifyDiagnosticFailure(error));
+        }
       }
       updateRuntimeState(globalDataPath, runtimeId, { status: paused ? 'paused' : 'running' });
       await heartbeatRuntime(paused ? 'paused' : 'running');

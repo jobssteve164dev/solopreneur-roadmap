@@ -24,6 +24,8 @@ test('fresh paginated GitHub observation survives the database round trip', asyn
 const endpoint = process.argv[3] || '';
 if (!process.argv.includes('--paginate') || !process.argv.includes('--jq')) process.exit(2);
 const alert = number => ({ number, state: 'open', security_advisory: {severity:'high', summary:'dependency'},
+  dependency: { package: { name: 'unsafe-package' }, manifest_path: 'package-lock.json' },
+  security_vulnerability: { vulnerable_version_range: '<2.0.0', first_patched_version: { identifier: '2.0.0' } },
   html_url: 'https://github.com/owner/project/security/dependabot/' + number });
 if (process.env.SOLOMAP_TEST_ALERT_PHASE === 'outage') process.exit(1);
 if (endpoint.includes('code-scanning') && process.env.SOLOMAP_TEST_ALERT_PHASE === 'partial') process.exit(1);
@@ -45,7 +47,7 @@ if (endpoint.includes('dependabot') && process.env.SOLOMAP_TEST_ALERT_PHASE === 
   });
   let saved;
   configureExternalSignalDataRequest(async (_, {operation, input}) => {
-    if (operation === 'read_project_registry') return { registry: { projects: [{path: root, securityRemediationEnabled: true, securityRemediationThreshold: 100}], hiddenProjects: [] } };
+    if (operation === 'read_project_registry') return { registry: { projects: [{path: root, securityRemediationEnabled: false, securityRemediationThreshold: 200}], hiddenProjects: [] } };
     if (operation === 'read_analysis_state') return {value: saved ? {cache:saved} : null};
     if (operation === 'reserve_external_refresh') return { requestId: input.requestId, generation: 1 };
     assert.equal(operation, 'commit_external_refresh');
@@ -56,7 +58,11 @@ if (endpoint.includes('dependabot') && process.env.SOLOMAP_TEST_ALERT_PHASE === 
   assert.equal(summary.stale, false);
   assert.equal(summary.openCriticalHigh, 101);
   assert.equal(saved.observation.openHigh.length, 101);
-  assert.equal(saved.remediation.threshold, 100);
+  assert.equal(saved.alerts[0].packageName, 'unsafe-package');
+  assert.equal(saved.alerts[0].manifestPath, 'package-lock.json');
+  assert.equal(saved.alerts[0].firstPatchedVersion, '2.0.0');
+  assert.equal(saved.remediation.threshold, 200, 'an observation episode exists before the automatic threshold is reached');
+  assert.equal(saved.remediation.batchId.length > 0, true, 'a disabled project still records a manual-remediation candidate');
   const batch = saved.remediation.batchId;
   assert.ok(batch);
   await loadExternalSecuritySummary(root, {globalDataPath:root, resolvedRepo:'owner/project', force:true});

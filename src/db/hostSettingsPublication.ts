@@ -31,6 +31,7 @@ export interface TodayProjectReadFact {
   pathFailure?: Failure;
   projectId?: string | null;
   roadmapRevision?: string;
+  securityRevision?: string;
 }
 export interface PreparedTodaySourceGuard {
   failure?: Failure;

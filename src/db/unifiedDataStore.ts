@@ -76,7 +76,7 @@ import type {
 } from '../piSessionStorage';
 import type { LearningOverview } from '../learningLedger';
 import { isTrashOrLocalPrivate } from '../learningQuality.js';
-import { todayRegistryRevision, todayRoadmapRevision, todayRoadmapSnapshotRevision, todaySourceRevision } from '../todayDecisionInputs.js';
+import { todayRegistryRevision, todayRoadmapRevision, todayRoadmapSnapshotRevision, todaySecurityRevision, todaySourceRevision } from '../todayDecisionInputs.js';
 import { extractTokenUsageFromOutput, normalizeTokenUsage } from '../tokenUsage';
 import { reportFiles } from '../growthReports.js';
 import { validateDirectGlobalPromptReview } from '../learningReviewApply.js';
@@ -7181,15 +7181,24 @@ export class UnifiedDataStore {
     const revisions = new Map(projects.map(project => {
       const fact = this.todayProjectReadFact(project.path, facts?.roots);
       fact.roadmapRevision = fact.projectId ? this.readTodayRoadmapRevision(fact.projectId) : '';
+      const security = fact.projectId ? this.readAnalysisState(fact.projectId, 'external', 'security') : { value: null };
+      const remediation = fact.projectId ? this.readAnalysisState(fact.projectId, 'security-remediation', 'current') : { value: null };
+      fact.securityRevision = todaySecurityRevision(security.value, remediation.value);
       if (fact.projectId) scopes.add(fact.projectId);
       return [project.path, fact.roadmapRevision];
     }));
+    const securityRevisions = new Map((facts?.roots || projects.map(project => {
+      const projectId = this.lookupProjectForRead(project.path);
+      const security = projectId ? this.readAnalysisState(projectId, 'external', 'security') : { value: null };
+      const remediation = projectId ? this.readAnalysisState(projectId, 'security-remediation', 'current') : { value: null };
+      return { root: project.path, securityRevision: todaySecurityRevision(security.value, remediation.value) };
+    })).map(fact => [fact.root, fact.securityRevision || '']));
     const learning = this.todayLearningRevisionRows([...scopes].sort());
     if (facts) {
       const versions = new Map(learning.map(row => [String(row.scope_key), Number(row.revision)]));
       facts.learning = [...scopes].map(scope => ({ scope, revision: versions.get(scope) ?? null }));
     }
-    if (todaySourceRevision(projects, revisions, digest(canonical(learning))) !== guard.revision) throw new Error('today_source_conflict');
+    if (todaySourceRevision(projects, revisions, digest(canonical(learning)), securityRevisions) !== guard.revision) throw new Error('today_source_conflict');
   }
 
   private applyHostSettingsPatch(input:HostSettingsPatch,prepared?:{root:PreparedDataWriteCommit;children:Map<string,()=>void>;todayGuard?:PreparedTodaySourceGuard;todayFeedback?:PreparedTodayFeedback;feedbackWrite?:()=>void}):void {
@@ -7730,6 +7739,13 @@ export class UnifiedDataStore {
     const current = this.readHostSettings({ namespace: 'project_autonomy', ownerScope: 'global' }).items.find(item => item.key === projectId);
     if (current) return current.value as Record<string, unknown>;
     return { projectId, projectPath, enabled: false, toolNetworkDisabled: false, epoch: 0, updatedAt: '' };
+  }
+
+  public readProjectActiveRunCount(input: { root: string }): { count: number } {
+    const projectId = this.lookupProjectForRead(String(input.root || ''));
+    if (!projectId) return { count: 0 };
+    const row = this.rows('SELECT COUNT(*) AS count FROM runs WHERE project_id=? AND finished_at IS NULL', [projectId])[0];
+    return { count: Number(row?.count || 0) };
   }
 
   public async publishLegacyProjectAutonomySetting(projectId:string,value:Record<string,unknown>,sourceHash:string):Promise<boolean> {
@@ -20765,6 +20781,16 @@ export class UnifiedDataStore {
     if (!row) return { objectId: null, revision: 0, value: null };
     const object = this.read(String(row.id));
     return { objectId: object.objectId, revision: object.revision, value: JSON.parse(String(object.data.content)) };
+  }
+  public readAnalysisStateHistory(objectId: string, revision: number, limit = 50): Array<{ revision: number; recordedAt: string; value: unknown }> {
+    if (!objectId || !Number.isSafeInteger(revision) || revision < 1) throw new Error('invalid_analysis_state_history');
+    const bounded = Math.max(1, Math.min(100, Math.trunc(limit) || 50));
+    return this.rows('SELECT revision,created_at FROM object_revisions WHERE object_id=? AND revision<=? ORDER BY revision DESC LIMIT ?', [objectId, revision, bounded])
+      .map(row => ({
+        revision: Number(row.revision),
+        recordedAt: new Date(Number(row.created_at)).toISOString(),
+        value: JSON.parse(String(this.read(objectId, Number(row.revision)).data.content))
+      }));
   }
   private stateWriteRequestKey(header:StateWriteHeader):string {
     return header.type==='analysis'?`analysis-state:${header.projectId || 'global'}:${header.namespace}:${header.key}:${header.idempotencyKey}`:`strategy-state:${header.projectId || 'global'}:${header.idempotencyKey}`;
