@@ -42,6 +42,27 @@ test('inbox publication preserves canonical bytes, references and unchanged repl
   assert.deepEqual(store.acceptInboxMessage(input),first);
   assert.throws(()=>store.acceptInboxMessage({...input,payload:{contentId:target},idempotencyKey:'inbox-reference-conflict'}),/inbox_identity_conflict/);
 });
+test('fresh inline content and its empty reference summary each need only one commit', async t => {
+  const store = fixture(t), bytes = Buffer.from('small launch receipt');
+  const prepared = require('../out/db/unifiedDataStore.js').prepareContentForStorage(bytes, 'text/plain', 'utf8');
+  await store.withPreparedContentOwnership(async () => {
+    const run = store.db.run;
+    let commits = 0;
+    store.db.run = function(sql, ...args) {
+      if (sql === 'COMMIT') commits++;
+      return run.call(this, sql, ...args);
+    };
+    try {
+      const id = await store.putPreparedContent(prepared, 'inline');
+      assert.equal(commits, 1);
+      await store.prepareContentReferencePublication(id, summarizeContentBytes(bytes));
+      assert.equal(commits, 2);
+      assert.deepEqual(store.content(id), bytes);
+      assert.equal(store.rows('SELECT ready FROM content_lifecycle_reference_pending WHERE content_id=?', [id])[0].ready, 1);
+      assert.equal(store.rows('SELECT 1 FROM content_lifecycle_reference_preparations').length, 0);
+    } finally { store.db.run = run; }
+  });
+});
 test('a complete prepared summary transfers to the index without reparsing the body', async t => {
   const store = fixture(t), target = store.putContent('target'), bytes = Buffer.from(JSON.stringify({ contentId: target }));
   const id = store.putContent(bytes);

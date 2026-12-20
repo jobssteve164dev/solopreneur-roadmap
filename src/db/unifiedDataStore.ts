@@ -3854,15 +3854,23 @@ export class UnifiedDataStore {
     if (existing) {
       return this.reusePreparedContent(String(existing.id),prepared,pin,assertLive);
     }
-    const id = this.allocatePreparedContentId(stagingKey, prepared.sha256, prepared.mimeType, baseEncoding);
-    const current = this.rows('SELECT sha256,mime_type,encoding FROM contents WHERE id=?', [id])[0];
-    if (current && (String(current.sha256) !== prepared.sha256 || String(current.mime_type) !== prepared.mimeType)) throw new Error('prepared_content_collision');
-    this.transaction(() => {
+    const inline = !prepared.encoding.startsWith('chunked:');
+    if (inline && (prepared.chunks.length || prepared.chunkIndexJson !== null || prepared.data.byteLength !== prepared.storedByteLength)) {
+      throw new Error('prepared_content_invalid');
+    }
+    // A fresh inline value has no chunk cleanup or asynchronous writes between staging and promotion.
+    const { id, current, promotion } = this.transaction(() => {
+      const id = this.allocatePreparedContentId(stagingKey, prepared.sha256, prepared.mimeType, baseEncoding);
+      const current = this.rows('SELECT sha256,mime_type,encoding FROM contents WHERE id=?', [id])[0];
+      if (current && (String(current.sha256) !== prepared.sha256 || String(current.mime_type) !== prepared.mimeType)) throw new Error('prepared_content_collision');
       if (current) this.db.run('UPDATE contents SET encoding=?,byte_length=?,stored_byte_length=0,data=?,chunk_index_json=NULL WHERE id=?', [`staging:${baseEncoding}:${id}`, prepared.byteLength, Buffer.alloc(0), id]);
       else this.db.run('INSERT INTO contents VALUES(?,?,?,?,?,?,?,NULL)', [id, prepared.sha256, prepared.mimeType, `staging:${baseEncoding}:${id}`, prepared.byteLength, 0, Buffer.alloc(0)]);
       pin(id);
       if (!current) this.registerPrivateContentStaging(id);
+      const promotion = inline && !current ? this.selectPreparedContentPromotion(id, prepared, pin, assertLive) : undefined;
+      return { id, current, promotion };
     });
+    if (promotion) return promotion.promoted ? promotion.id : this.reusePreparedContent(promotion.id, prepared, pin, assertLive);
     if (current) for (;;) {
       const old = this.rows('SELECT ordinal FROM content_chunks WHERE content_id=? ORDER BY ordinal LIMIT 64', [id]);
       if (!old.length) break;
@@ -3886,8 +3894,6 @@ export class UnifiedDataStore {
       }
       const stored = this.rows('SELECT COUNT(*) AS count,COALESCE(SUM(length(data)),0) AS bytes FROM content_chunks WHERE content_id=?', [id])[0];
       if (Number(stored.count) !== prepared.chunks.length || Number(stored.bytes) !== prepared.storedByteLength) throw new Error('prepared_content_invalid');
-    } else if (prepared.chunks.length || prepared.chunkIndexJson !== null || prepared.data.byteLength !== prepared.storedByteLength) {
-      throw new Error('prepared_content_invalid');
     }
     const selected=this.selectPreparedContentPromotion(id,prepared,pin,assertLive);
     return selected.promoted?selected.id:this.reusePreparedContent(selected.id,prepared,pin,assertLive);
@@ -21257,6 +21263,16 @@ export class UnifiedDataStore {
   }
   private async writeContentReferencePublication(contentId: string, summary: ContentReferenceSummary, reservationToken: object): Promise<void> {
     const ownerId = this.requireContentPreparationOwner();
+    const finish = () => {
+      const row = this.rows(`SELECT 1 FROM content_lifecycle_reference_preparations p JOIN contents c ON c.id=p.content_id
+        WHERE p.owner_id=? AND p.content_id=? AND p.sha256=c.sha256 AND p.sha256=? AND c.byte_length=? AND p.total=p.committed`, [ownerId, contentId, summary.sha256, summary.byteLength])[0];
+      if (!row || !this.liveContentPreparationOwners.has(ownerId)) throw new Error('content_reference_preparation_changed');
+      this.db.run(`INSERT INTO content_lifecycle_reference_pending VALUES(?,lower(hex(randomblob(16))),?,1)
+        ON CONFLICT(content_id) DO UPDATE SET version=excluded.version,enqueued_at=excluded.enqueued_at,ready=1`, [contentId, Date.now()]);
+      this.db.run('DELETE FROM content_lifecycle_reference_unpublished WHERE content_id=?', [contentId]);
+      this.db.run('DELETE FROM content_lifecycle_reference_faults WHERE source_id=?', [contentId]);
+      this.db.run('DELETE FROM content_lifecycle_reference_preparations WHERE owner_id=? AND content_id=?', [ownerId, contentId]);
+    };
     this.transaction(() => {
       const row = this.rows('SELECT sha256,byte_length FROM contents WHERE id=?', [contentId])[0];
       if (!row || row.sha256 !== summary.sha256 || Number(row.byte_length) !== summary.byteLength) throw new Error('content_reference_summary_mismatch');
@@ -21269,6 +21285,7 @@ export class UnifiedDataStore {
       if (this.db.getRowsModified()) this.db.run('UPDATE content_lifecycle_reference_progress SET revision=revision+1 WHERE id=1');
       this.db.run(`INSERT INTO content_lifecycle_reference_pending VALUES(?,lower(hex(randomblob(16))),?,?)
         ON CONFLICT(content_id) DO UPDATE SET version=excluded.version,enqueued_at=excluded.enqueued_at,ready=CASE WHEN ready=1 OR excluded.ready=1 THEN 1 ELSE -1 END`, [contentId, Date.now(), complete ? 1 : -1]);
+      if (!summary.targets.length) finish();
     });
     const targets = new Set(summary.targets);
     this.contentGc().invalidateReservations(targets);
@@ -21279,6 +21296,7 @@ export class UnifiedDataStore {
     if (!registered) this.contentReferenceReservationSources.set(ownerId, registered = new Map());
     registered.set(contentId, reservationToken);
     this.installContentReferenceExemption(contentId, ownerId, summary);
+    if (!summary.targets.length) return;
     for (;;) {
       if (!this.liveContentPreparationOwners.has(ownerId)) throw new Error('prepared_content_owner_finished');
       const state = this.rows('SELECT committed,total FROM content_lifecycle_reference_preparations WHERE owner_id=? AND content_id=?', [ownerId, contentId])[0];
@@ -21297,16 +21315,7 @@ export class UnifiedDataStore {
       });
       await new Promise<void>(resolve => setImmediate(resolve));
     }
-    this.transaction(() => {
-      const row = this.rows(`SELECT 1 FROM content_lifecycle_reference_preparations p JOIN contents c ON c.id=p.content_id
-        WHERE p.owner_id=? AND p.content_id=? AND p.sha256=c.sha256 AND p.sha256=? AND c.byte_length=? AND p.total=p.committed`, [ownerId, contentId, summary.sha256, summary.byteLength])[0];
-      if (!row || !this.liveContentPreparationOwners.has(ownerId)) throw new Error('content_reference_preparation_changed');
-      this.db.run(`INSERT INTO content_lifecycle_reference_pending VALUES(?,lower(hex(randomblob(16))),?,1)
-        ON CONFLICT(content_id) DO UPDATE SET version=excluded.version,enqueued_at=excluded.enqueued_at,ready=1`, [contentId, Date.now()]);
-      this.db.run('DELETE FROM content_lifecycle_reference_unpublished WHERE content_id=?', [contentId]);
-      this.db.run('DELETE FROM content_lifecycle_reference_faults WHERE source_id=?', [contentId]);
-      this.db.run('DELETE FROM content_lifecycle_reference_preparations WHERE owner_id=? AND content_id=?', [ownerId, contentId]);
-    });
+    this.transaction(finish);
   }
   private contentRepair(): ContentLifecycleRepair {
     return this.storageRepair ||= new ContentLifecycleRepair({
