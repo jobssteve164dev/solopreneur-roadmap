@@ -9095,6 +9095,7 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
         }
         case 'settingsLoaded':
           if (message.requestId && message.requestId !== latestSettingsRequestId) break;
+          const firstSettings = !settingsDataLoaded && message.hydrated !== false;
           if (message.hydrated !== false) settingsDataLoaded = true;
           reportSidebarCoreReady();
           const loadedSettings = message.settings || {};
@@ -9123,6 +9124,7 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
             });
           }
           if (!settingsDirtyKeys.has('cliPath')) applySettingCliPath(loadedSettings.cliPath || 'agy');
+          if (firstSettings || defaultAgentChanged) syncComposerAgentDefaults();
           if (settingCognitiveEngineAgent && !settingsDirtyKeys.has('cognitiveEngineAgent')) {
             setSoloSelectValue(settingCognitiveEngineAgent, loadedSettings.cognitiveEngineAgent && loadedSettings.cognitiveEngineAgent !== 'local_only' ? loadedSettings.cognitiveEngineAgent : 'follow_main');
           }
@@ -10705,8 +10707,26 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
 
     document.addEventListener('click', () => closeSoloSelects());
 
-    function getAgentOptions(node) {
-      return SoloMapWebview.getAgentOptions(getEffectiveSettingCliPath() || 'agy', node && node.agentCli);
+    function composerAgent(targetId) {
+      return projectConversationAgentSelections[targetId] || getLoadedAgentCliPath();
+    }
+
+    function composerAgentOptions(node, selected) {
+      const options = SoloMapWebview.getAgentOptions(selected || getLoadedAgentCliPath(), node && node.agentCli);
+      if (!selected) options.unshift({ value: '', label: currentLanguage === 'zh' ? '默认' : 'Default' });
+      return options;
+    }
+
+    function syncComposerAgentDefaults() {
+      portfolioList.querySelectorAll('[data-project-continue-agent]').forEach(select => {
+        const targetId = select.getAttribute('data-conversation-target-id') || '';
+        if (projectConversationAgentSelections[targetId]) return;
+        const cli = composerAgent(targetId);
+        const panel = select.closest('[data-project-continue-composer]');
+        setSoloSelectOptions(select, composerAgentOptions(null, cli), cli);
+        if (panel) setSoloSelectOptions(panel.querySelector('[data-project-continue-model]'),
+          getAgentModelOptions(cli), getTargetModelValue(targetId, cli));
+      });
     }
 
     function projectSoloTargetId(projectPath) {
@@ -10738,13 +10758,9 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
         : activeMode === 'flow'
           ? (projectContinueDrafts['flow:' + projectPath] || '')
           : (projectContinueDrafts[targetId] ?? (projectContinueNodeSelections[projectPath] ? '' : projectContinueDrafts[getProjectContinueDraftKey(projectPath)]) ?? '');
-      const agentOptions = activeMode === 'solo'
-        ? getAgentOptions({ agentCli: getEffectiveSettingCliPath() || 'agy' })
-        : activeMode === 'flow'
-          ? getAgentOptions({ agentCli: getEffectiveSettingCliPath() || 'agy' })
-          : getAgentOptions(node);
-      const modelTargetId = activeMode === 'flow' ? ('flow:' + projectPath) : targetId;
-      const selectedAgentCli = projectConversationAgentSelections[modelTargetId] || getEffectiveSettingCliPath() || node?.agentCli || 'agy';
+      const modelTargetId = targetId;
+      const selectedAgentCli = composerAgent(modelTargetId);
+      const agentOptions = composerAgentOptions(activeMode === 'continue' ? node : null, selectedAgentCli);
       return \`
         <div class="portfolio-compose" data-project-continue-composer>
           <div class="portfolio-mode-toggle">
@@ -10921,13 +10937,12 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
           event.stopPropagation();
           const panel = sendButton.closest('[data-project-continue-composer]');
           const input = panel ? panel.querySelector('[data-project-conversation-input]') : null;
-          const agentSelect = panel ? panel.querySelector('[data-project-continue-agent]') : null;
           const modelSelect = panel ? panel.querySelector('[data-project-continue-model]') : null;
           const mode = sendButton.getAttribute('data-conversation-mode') || 'continue';
           const projectPath = sendButton.getAttribute('data-project-path') || currentProjects.selectedProjectPath;
           const targetId = sendButton.getAttribute('data-conversation-target-id') || '';
           const userMessage = input ? input.value : '';
-          const selectedAgentCli = getSoloSelectValue(agentSelect);
+          const selectedAgentCli = composerAgent(targetId);
           const selectedModel = getSoloSelectValue(modelSelect);
           const nodeId = sendButton.getAttribute('data-next-node-id');
           const send = () => {
@@ -10990,7 +11005,7 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
       container.querySelectorAll('[data-project-continue-model]').forEach(select => {
         const targetId = select.getAttribute('data-conversation-target-id') || '';
         bindSoloSelect(select, (value) => {
-          const cli = projectConversationAgentSelections[targetId] || getEffectiveSettingCliPath() || 'agy';
+          const cli = composerAgent(targetId);
           setTargetModelValue(targetId, cli, value, true);
         });
       });
@@ -12885,7 +12900,7 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
           const launchActionId = beginSidebarAgentAction(button, projectPath);
           if (!launchActionId) return;
           const targetId = projectSoloTargetId(projectPath);
-          const agentCli = projectConversationAgentSelections[targetId] || getEffectiveSettingCliPath() || 'agy';
+          const agentCli = composerAgent(targetId);
           const model = getTargetModelValue(targetId, agentCli);
           projectConversationModes[projectPath] = 'solo';
           deliveryActionMessage = t('deliveryActionStarted');
@@ -12911,7 +12926,7 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
           const launchActionId = beginSidebarAgentAction(button, projectPath);
           if (!launchActionId) return;
           const targetId = projectSoloTargetId(projectPath);
-          const agentCli = projectConversationAgentSelections[targetId] || getEffectiveSettingCliPath() || 'agy';
+          const agentCli = composerAgent(targetId);
           const model = getTargetModelValue(targetId, agentCli);
           const remediation = securityActionRemediation(project.security);
           projectConversationModes[projectPath] = 'solo';
@@ -12948,7 +12963,7 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
           const launchActionId = beginSidebarAgentAction(button, projectPath);
           if (!launchActionId) return;
           const targetId = projectSoloTargetId(projectPath);
-          const agentCli = projectConversationAgentSelections[targetId] || getEffectiveSettingCliPath() || 'agy';
+          const agentCli = composerAgent(targetId);
           const model = getTargetModelValue(targetId, agentCli);
           projectConversationModes[projectPath] = 'solo';
           deliveryActionMessage = t('pullRequestActionStarted');
@@ -12984,7 +12999,7 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
           const launchActionId = beginSidebarAgentAction(button, projectPath);
           if (!launchActionId) return;
           const targetId = projectSoloTargetId(projectPath);
-          const agentCli = projectConversationAgentSelections[targetId] || getEffectiveSettingCliPath() || 'agy';
+          const agentCli = composerAgent(targetId);
           const model = getTargetModelValue(targetId, agentCli);
           projectConversationModes[projectPath] = 'solo';
           deliveryActionMessage = t('deliveryActionStarted');
@@ -13190,7 +13205,7 @@ export function getSidebarWebviewHtml(webview: vscode.Webview, extensionUri: vsc
           const launchActionId = beginSidebarAgentAction(button, projectPath);
           if (!launchActionId) return;
           const targetId = projectSoloTargetId(projectPath);
-          const agentCli = projectConversationAgentSelections[targetId] || getEffectiveSettingCliPath() || 'agy';
+          const agentCli = composerAgent(targetId);
           const model = getTargetModelValue(targetId, agentCli);
           projectConversationModes[projectPath] = 'solo';
           issueActionMessage = t('issueAgentStarted');

@@ -206,3 +206,32 @@ test('Actions and Issues launch once while refreshes cross pointer and keyboard 
     });
   } finally { await browser.close(); }
 });
+
+test('a late Codex default replaces the initial placeholder without replacing an explicit selection', async () => {
+  const html = getSidebarWebviewHtml({ asWebviewUri: () => '', cspSource: '' }, { fsPath: path.resolve(__dirname, '../..') });
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.route('**/*', route => route.abort());
+    await page.evaluate(() => {
+      window.messages = [];
+      window.acquireVsCodeApi = () => ({ postMessage: m => window.messages.push(m), getState: () => ({}), setState() {} });
+    });
+    await page.setContent(html);
+    const project = { path: '/isolated/default', name: 'Default', nodes: [] };
+    const deliver = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', { data })), data);
+    await deliver({ command: 'projectsLoaded', projects: { projects: [project], portfolio: [project], selectedProjectPath: project.path } });
+    const agent = page.locator('[data-project-continue-agent]').first();
+    const input = page.locator('[data-project-conversation-input]').first();
+    assert.equal(await agent.getAttribute('data-value'), '');
+    await input.fill('first task');
+    await deliver({ command: 'settingsLoaded', settings: { cliPath: '/usr/local/bin/codex' }, hydrated: true });
+    assert.equal(await agent.getAttribute('data-value'), '/usr/local/bin/codex');
+    await page.locator('[data-project-continue-send]').first().click();
+    assert.equal(await page.evaluate(() => window.messages.find(m => m.command === 'conversation.runSolo')?.agentCli), '/usr/local/bin/codex');
+    await agent.locator('[data-solo-trigger]').click();
+    await agent.locator('[data-solo-option-value="claude"]').click();
+    await deliver({ command: 'settingsLoaded', settings: { cliPath: 'agy' }, hydrated: true });
+    assert.equal(await agent.getAttribute('data-value'), 'claude');
+  } finally { await browser.close(); }
+});
