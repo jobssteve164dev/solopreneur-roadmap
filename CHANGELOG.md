@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.0.661 - 2026-12-20
+
+### Changed
+- combine synchronous inline content staging and empty reference publication commits (948429e)
+
+### Fixed
+- preserve the configured agent across delayed sidebar settings and manual selection (b2845f0)
+- keep the selected CLI and terminal per launch, honor close requests and isolate startup from reference scans (bfc4914)
+
+### Release Checks
+- Built from repository commits and packaged by the release workflow.
+- Marketplace and Open VSX publishing are handled by CI; Open VSX visibility may lag after publish succeeds.
+
 ## 0.0.660 - 2026-11-30
 
 ### Added
