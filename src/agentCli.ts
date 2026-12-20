@@ -237,6 +237,11 @@ export function resolveCommandOnSearchPath(command: string, searchPaths?: string
   const extensions = process.platform === 'win32'
     ? (process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
     : [''];
+  // PATH already has priority over login shells. Avoid starting a shell on a hit.
+  if (!searchPaths) {
+    const direct = resolveCommandOnSearchPath(trimmed, (process.env.PATH || '').split(path.delimiter).filter(Boolean));
+    if (direct) return direct;
+  }
   for (const dir of searchPaths || getExecutableSearchPaths()) {
     for (const ext of extensions) {
       const candidate = path.join(dir, `${expanded}${ext}`);

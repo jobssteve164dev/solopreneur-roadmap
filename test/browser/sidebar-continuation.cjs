@@ -106,7 +106,8 @@ test('same-numbered conversations keep pending and settled state isolated by pro
     assert.equal(continuation.nodeId, '__solo__');
     assert.equal(continuation.conversationId, '42');
     assert.match(continuation.interactionId, /^ui:/);
-    assert.ok(continuation.interactionWallMs > 0);
+    assert.ok(continuation.interactionAcceptedWallMs > 0);
+    assert.equal(parseInt(continuation.interactionId.split(':')[1], 36), continuation.interactionAcceptedWallMs);
     assert.equal(await pending(projects[0].path), true);
     await deliver({ command: 'projectSelectionChanged', projectRoot: projects[1].path, generation: 1 });
     await deliver(snapshot(projects[1].path));
@@ -157,7 +158,9 @@ test('Actions and Issues launch once while refreshes cross pointer and keyboard 
         if (kind === 'issue') {
           await page.locator('[data-toggle-issue-panel]').click();
           await page.locator('[data-expand-issue-number="13"]').click();
-          await deliver({ command: 'issueDetailsLoaded', projectPath: project.path, ok: true, issue: { number: 13, title: 'Improve home', state: 'OPEN' }, comments: [] });
+          const request = await page.evaluate(() => window.messages.findLast(message => message.command === 'issue.getDetails'));
+          assert.equal(request.issueNumber, 13);
+          await deliver({ command: 'issueDetailsLoaded', projectPath: project.path, requestId: request.requestId, issueNumber: request.issueNumber, ok: true, issue: { number: 13, title: 'Improve home', state: 'OPEN' }, comments: [] });
         } else await page.locator('[data-toggle-delivery-panel]').click();
         const button = page.locator(selector);
         await button.scrollIntoViewIfNeeded();

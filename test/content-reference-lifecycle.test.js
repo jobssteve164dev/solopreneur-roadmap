@@ -141,3 +141,17 @@ test('deep valid historical JSON cannot exhaust the reference parser call stack'
   drain(store);
   assert.deepEqual(store.rows('SELECT target_id FROM content_lifecycle_edges WHERE source_id=?', [id]).map(row => row.target_id), ['deep-target']);
 });
+
+test('reference queue skips the historical interval and keeps FIFO across ready ranges', t => {
+  const store = fixture(t);
+  store.db.run("UPDATE content_lifecycle_reference_progress SET cursor='b',upper_id='y',prefer_pending=1 WHERE id=1");
+  for (const [id, ready, time] of [['d',1,1],['z',1,2],['a',1,3],['m',0,4]]) {
+    store.db.run('INSERT INTO content_lifecycle_reference_pending VALUES(?,?,?,?)', [id,id,time,ready]);
+  }
+  for (const id of ['z','a','m']) {
+    store.db.run('UPDATE content_lifecycle_reference_progress SET prefer_pending=1 WHERE id=1');
+    const batch = store.prepareStorageReferenceBatch();
+    assert.equal(batch.sourceId, id);
+    assert.equal(store.commitStorageReferenceBatch(batch).applied, true);
+  }
+});

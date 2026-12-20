@@ -1,3 +1,8 @@
+import { AsyncLocalStorage } from 'async_hooks';
+
+const launchTerminal = new AsyncLocalStorage<unknown>();
+export function currentLaunchTerminal(): unknown { return launchTerminal.getStore(); }
+
 export interface ConversationLaunchCoordination<TSnapshot, TTerminal, TTarget, TResult> {
   captureSnapshot(): TSnapshot | null | undefined;
   openTerminal(snapshot: TSnapshot): Promise<TTerminal>;
@@ -25,7 +30,7 @@ export async function coordinateConversationLaunch<TSnapshot, TTerminal, TTarget
   }
 
   try {
-    return await input.execute({ snapshot, terminal: terminalResult.value, target: targetResult.value });
+    return await launchTerminal.run(terminalResult.value, () => input.execute({ snapshot, terminal: terminalResult.value, target: targetResult.value }));
   } finally {
     await input.releaseTarget?.(targetResult.value);
     await input.releaseTerminal?.(terminalResult.value);

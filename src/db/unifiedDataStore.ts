@@ -21381,9 +21381,16 @@ export class UnifiedDataStore {
         return row ? { id: row.id, scanCursor: String(row.id) } : undefined;
       };
       const queued = () => {
-        const row = this.rows(`SELECT content_id AS id FROM content_lifecycle_reference_pending q WHERE
-          (ready=1 OR NOT EXISTS(SELECT 1 FROM content_lifecycle_reference_preparations p WHERE p.content_id=q.content_id))
-          AND (ready<>1 OR content_id<=? OR content_id>?) ORDER BY enqueued_at,content_id LIMIT 1`, [state.cursor, state.upper_id])[0];
+        // Most ready rows belong to the historical scan. Seek around that range
+        // before ordering the eligible rows, keeping FIFO across all three sets.
+        const row = this.rows(`SELECT content_id AS id,enqueued_at FROM content_lifecycle_reference_pending q
+          INDEXED BY content_lifecycle_reference_pending_ready
+          WHERE ready IN (-1,0) AND NOT EXISTS(SELECT 1 FROM content_lifecycle_reference_preparations p WHERE p.content_id=q.content_id)
+          UNION ALL SELECT content_id,enqueued_at FROM content_lifecycle_reference_pending
+          INDEXED BY content_lifecycle_reference_pending_ready WHERE ready=1 AND content_id<=?
+          UNION ALL SELECT content_id,enqueued_at FROM content_lifecycle_reference_pending
+          INDEXED BY content_lifecycle_reference_pending_ready WHERE ready=1 AND content_id>?
+          ORDER BY enqueued_at,id LIMIT 1`, [state.cursor, state.upper_id])[0];
         return row ? { id: row.id, scanCursor: null } : undefined;
       };
       const next = job ? { id: job.source_id, scanCursor: job.scan_cursor === null ? null : String(job.scan_cursor) }

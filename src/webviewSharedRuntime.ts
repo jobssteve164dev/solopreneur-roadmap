@@ -296,6 +296,8 @@ function bootstrapSoloMapWebviewRuntime(): void {
     pending.timer = root.setTimeout(() => {
       const current = pendingAcknowledgedMessages.get(id);
       if (!current) return;
+      // Keep crash recovery live without flooding a busy Extension Host.
+      current.delayMs = Math.min(current.delayMs * 2, 60_000);
       current.postMessage(current.message);
       scheduleAcknowledgedMessage(id);
     }, pending.delayMs);

@@ -32,3 +32,28 @@ test('the actual Agent launch releases the Writer while Compute prepares complet
   assert.equal(observer.rows('SELECT COUNT(*) AS n FROM content_lifecycle_prepare_owners')[0].n,0);assert.equal(observer.rows('SELECT COUNT(*) AS n FROM content_lifecycle_prepare_pins')[0].n,0);
   t.diagnostic(JSON.stringify({promptBytes:Buffer.byteLength(input.prompt),readsDuring,writesDuring,qualification:'actual Runtime Writer/Compute/Reader and serialized consumer; functional overlap only, not formal Host/Browser SLO or retained-history resource gate'}));
 });
+
+test('ten concurrent launches in one project keep independent commands and identities', async t => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'solomap-concurrent-launch-'));
+  const root = path.join(base, 'data'), workspaceRoot = path.join(base, 'project');
+  fs.mkdirSync(workspaceRoot);
+  const setup = new UnifiedDataStore(root);
+  await setup.registerProject({ root: workspaceRoot });
+  const databaseId = setup.databaseId;
+  setup.close();
+  const domains = await RuntimeDataExecutionDomains.start({ root, databaseId });
+  t.after(() => domains.close());
+  const started = performance.now();
+  const results = await Promise.all(Array.from({length: 10}, async (_, index) => {
+    const agentCli = index % 2 ? 'codex' : 'agy';
+    const input = { agentCli, selectedModel: 'auto', prompt: 'task ' + index, userMessage: 'task ' + index,
+      workspaceRoot, nodeId: '__solo__', executionLogId: index + 1, runKind: 'solo', globalDataPath: root,
+      taskPermissionMode: 'auto', deliveryOwner: { id: 'runtime-window', pid: process.pid, birth: '' } };
+    const result = JSON.parse(await domains.dispatchSerialized({ operation: 'prepare_agent_launch', input }));
+    assert.equal(result.status.agentCli, agentCli);
+    assert.equal(result.status.rootExecutionLogId, index + 1);
+    return result.runId;
+  }));
+  assert.equal(new Set(results).size, 10);
+  t.diagnostic('10 preparations in ' + Math.round(performance.now() - started) + ' ms');
+});

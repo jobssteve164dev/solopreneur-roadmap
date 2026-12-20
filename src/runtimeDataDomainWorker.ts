@@ -136,12 +136,6 @@ function createRemoteCognitiveRunner(): IntelligenceCognitiveRunner {
 if (configuration.affinity === 'network-worker') {
   configureExternalSignalDataRequest((_root, request) => requestInternalWriter(request));
 }
-let maintenanceComputeWorker: Worker | undefined;
-let maintenanceComputeThreadId = 0;
-let maintenanceComputeSequence = 0;
-const maintenanceComputePending = new Map<number, { resolve(value: any): void; reject(error: Error): void }>();
-let maintenanceComputeReady: Promise<void> = Promise.resolve();
-let maintenanceComputeRestartTimer: NodeJS.Timeout | undefined;
 let gitComputeTail: Promise<void> = Promise.resolve();
 let writerGenerationFenced = false;
 let generationStopping = false;
@@ -401,66 +395,91 @@ async function executeDatabaseGeneration(request: RuntimeDataRequest, releaseAdm
   }
 }
 
-function rejectMaintenanceComputePending(error: Error): void {
-  for (const pending of maintenanceComputePending.values()) pending.reject(error);
-  maintenanceComputePending.clear();
-}
+// Both workers read snapshots. Publication still goes through the single writer.
+function createComputeLane() {
+  let maintenanceComputeWorker: Worker | undefined;
+  let maintenanceComputeThreadId = 0;
+  let maintenanceComputeSequence = 0;
+  const maintenanceComputePending = new Map<number, { resolve(value: any): void; reject(error: Error): void }>();
+  let maintenanceComputeReady: Promise<void> = Promise.resolve();
+  let maintenanceComputeRestartTimer: NodeJS.Timeout | undefined;
 
-function startMaintenanceComputeWorker(): Promise<void> {
-  if (configuration.affinity !== 'writer-actor' || closing) return Promise.resolve();
-  if (maintenanceComputeWorker) return maintenanceComputeReady;
-  maintenanceComputeReady = new Promise<void>((resolve, reject) => {
-    const worker = new Worker(path.join(__dirname, 'maintenanceComputeWorker.js'), { workerData: { root: configuration.root, databaseId: configuration.databaseId } });
-    let workerFailure:Error|undefined;
-    maintenanceComputeWorker = worker;
-    worker.on('message', (message: { id?: number; ready?: boolean; threadId?: number; result?: unknown; error?: string; errorCode?: string }) => {
-      if (message.ready) {
-        maintenanceComputeThreadId = Number(message.threadId || 0);
-        resolve();
-        return;
+  function rejectMaintenanceComputePending(error: Error): void {
+    for (const pending of maintenanceComputePending.values()) pending.reject(error);
+    maintenanceComputePending.clear();
+  }
+
+  function startMaintenanceComputeWorker(): Promise<void> {
+    if (configuration.affinity !== 'writer-actor' || closing) return Promise.resolve();
+    if (maintenanceComputeWorker) return maintenanceComputeReady;
+    maintenanceComputeReady = new Promise<void>((resolve, reject) => {
+      const worker = new Worker(path.join(__dirname, 'maintenanceComputeWorker.js'), { workerData: { root: configuration.root, databaseId: configuration.databaseId } });
+      let workerFailure:Error|undefined;
+      maintenanceComputeWorker = worker;
+      worker.on('message', (message: { id?: number; ready?: boolean; threadId?: number; result?: unknown; error?: string; errorCode?: string }) => {
+        if (message.ready) {
+          maintenanceComputeThreadId = Number(message.threadId || 0);
+          resolve();
+          return;
+        }
+        const pending = maintenanceComputePending.get(Number(message.id));
+        if (!pending) return;
+        maintenanceComputePending.delete(Number(message.id));
+        if (message.error) pending.reject(Object.assign(new Error(message.error), message.errorCode ? { code: message.errorCode } : {}));
+        else pending.resolve(message.result);
+      });
+      worker.once('error', error => {workerFailure = error;});
+      worker.once('exit', code => {
+        const failure=Object.assign(new Error(`maintenance_compute_exited:${code}`),{cause:workerFailure});
+        reject(failure);
+        if (maintenanceComputeWorker !== worker) return;
+        maintenanceComputeWorker = undefined;
+        maintenanceComputeThreadId = 0;
+        rejectMaintenanceComputePending(failure);
+        if (closing) return;
+        maintenanceComputeRestartTimer = setTimeout(() => {
+          maintenanceComputeRestartTimer = undefined;
+          void startMaintenanceComputeWorker().catch(error => {
+            process.stderr.write(`SoloMap maintenance compute worker restart: ${String(error)}\n`);
+          });
+        }, 50);
+        maintenanceComputeRestartTimer.unref();
+      });
+    });
+    return maintenanceComputeReady;
+  }
+
+  const computeMaintenance = async <T>(operation: string, input: Record<string, unknown>): Promise<T> => {
+    if (configuration.affinity !== 'writer-actor') throw new Error('maintenance_compute_writer_required');
+    if (closing) throw new Error('maintenance_compute_closing');
+    await startMaintenanceComputeWorker();
+    if (closing) throw new Error('maintenance_compute_closing');
+    const id = ++maintenanceComputeSequence;
+    return new Promise<T>((resolve, reject) => {
+      maintenanceComputePending.set(id, { resolve, reject });
+      try { maintenanceComputeWorker!.postMessage({ id, operation, ...input }); }
+      catch (error) {
+        maintenanceComputePending.delete(id);
+        reject(error);
       }
-      const pending = maintenanceComputePending.get(Number(message.id));
-      if (!pending) return;
-      maintenanceComputePending.delete(Number(message.id));
-      if (message.error) pending.reject(Object.assign(new Error(message.error), message.errorCode ? { code: message.errorCode } : {}));
-      else pending.resolve(message.result);
     });
-    worker.once('error', error => {workerFailure = error;});
-    worker.once('exit', code => {
-      const failure=Object.assign(new Error(`maintenance_compute_exited:${code}`),{cause:workerFailure});
-      reject(failure);
-      if (maintenanceComputeWorker !== worker) return;
-      maintenanceComputeWorker = undefined;
-      maintenanceComputeThreadId = 0;
-      rejectMaintenanceComputePending(failure);
-      if (closing) return;
-      maintenanceComputeRestartTimer = setTimeout(() => {
-        maintenanceComputeRestartTimer = undefined;
-        void startMaintenanceComputeWorker().catch(error => {
-          process.stderr.write(`SoloMap maintenance compute worker restart: ${String(error)}\n`);
-        });
-      }, 50);
-      maintenanceComputeRestartTimer.unref();
-    });
-  });
-  return maintenanceComputeReady;
+  };
+
+  function stop(): Promise<number> {
+    if (maintenanceComputeRestartTimer) clearTimeout(maintenanceComputeRestartTimer);
+    rejectMaintenanceComputePending(new Error('maintenance_compute_closing'));
+    return maintenanceComputeWorker?.terminate() ?? Promise.resolve(0);
+  }
+
+  return { start: startMaintenanceComputeWorker, request: computeMaintenance, stop, get threadId() { return maintenanceComputeThreadId; } };
 }
 
-const computeMaintenance = async <T>(operation: string, input: Record<string, unknown>): Promise<T> => {
-  if (configuration.affinity !== 'writer-actor') throw new Error('maintenance_compute_writer_required');
-  if (closing) throw new Error('maintenance_compute_closing');
-  await startMaintenanceComputeWorker();
-  if (closing) throw new Error('maintenance_compute_closing');
-  const id = ++maintenanceComputeSequence;
-  return new Promise<T>((resolve, reject) => {
-    maintenanceComputePending.set(id, { resolve, reject });
-    try { maintenanceComputeWorker!.postMessage({ id, operation, ...input }); }
-    catch (error) {
-      maintenanceComputePending.delete(id);
-      reject(error);
-    }
-  });
-};
+const maintenance = createComputeLane();
+const launch = createComputeLane();
+const launchContext = new AsyncLocalStorage<boolean>();
+const computeMaintenance = <T>(operation: string, input: Record<string, unknown>): Promise<T> =>
+  (launchContext.getStore() ? launch : maintenance).request<T>(operation, input);
+let maintenanceComputeReady = Promise.resolve();
 
 async function runProjectGrowthRefresh(request: RuntimeDataRequest): Promise<unknown> {
   if (configuration.affinity !== 'writer-actor') throw new Error('project_growth_writer_required');
@@ -605,7 +624,7 @@ async function drainPendingDocumentationProjectionQuantum(): Promise<{ processed
   });
 }
 if (configuration.affinity === 'writer-actor') {
-  maintenanceComputeReady = startMaintenanceComputeWorker();
+  maintenanceComputeReady = Promise.all([maintenance.start(), launch.start()]).then(() => undefined);
   store.setProjectMigrationInspectionCompute(value => computeMaintenance('inspect_project_migration_source', { value }));
   store.setScheduleSyncCompute(value => computeMaintenance('prepare_schedule_sync',{value}));
   store.setHostSettingsCompute({
@@ -1011,20 +1030,12 @@ port.on('message', async (message: { id?: number; request?: RuntimeDataRequest; 
     generationStopping = true;
     for (const pending of internalWriterPending.values()) pending.reject(new Error('runtime_internal_writer_closing'));
     internalWriterPending.clear();
-    if (maintenanceComputeRestartTimer) clearTimeout(maintenanceComputeRestartTimer);
-    maintenanceComputeRestartTimer = undefined;
-    if (maintenanceComputeWorker) {
-      const worker = maintenanceComputeWorker;
-      maintenanceComputeStopping = worker.terminate();
-      rejectMaintenanceComputePending(new Error('maintenance_compute_closing'));
-    }
+    maintenanceComputeStopping = Promise.all([maintenance.stop(), launch.stop()]).then(([code]) => code);
     await Promise.allSettled([...generationSnapshotWorkers, ...generationComputeWorkers].map(worker => worker.close()));
     await maintenanceComputeStopping;
     await Promise.allSettled([...generationJobs]);
     const releaseWriter = await acquireWriterGate(true);
     try {
-      if (maintenanceComputeRestartTimer) clearTimeout(maintenanceComputeRestartTimer);
-      maintenanceComputeRestartTimer = undefined;
       if (projectionRestartTimer) clearTimeout(projectionRestartTimer);
       projectionRestartTimer = undefined;
       if (projectionWorker) {
@@ -1103,7 +1114,9 @@ port.on('message', async (message: { id?: number; request?: RuntimeDataRequest; 
       ? await activityContext.run(id, () => serializeGitOperation(() => operations(message.request!)))
       : configuration.affinity === 'external-worker' && configuration.externalRole === 'conversation' && message.request.operation === 'start_conversation'
       ? await activityContext.run(id, () => requestInternalRuntime(message.request!))
-      : await activityContext.run(id, () => operations(message.request!));
+      : await activityContext.run(id, () => launchContext.run(
+          ['prepare_agent_launch', 'begin_run_delivery', 'claim_run', 'stop_run'].includes(message.request!.operation),
+          () => operations(message.request!)));
     if (configuration.affinity === 'writer-actor') {
       if (message.request.operation === 'initialize_project_registry' || message.request.operation === 'patch_project_registry') {
         publishProjectRegistryProjection(result as ProjectRegistrySnapshot);
@@ -1122,7 +1135,7 @@ port.on('message', async (message: { id?: number; request?: RuntimeDataRequest; 
 });
 
 void Promise.all([maintenanceComputeReady,intelligenceReady,legacyRuntimeReady]).then(() => {
-  port.postMessage({ ready: true, threadId, maintenanceThreadId: maintenanceComputeThreadId, affinity: configuration.affinity });
+  port.postMessage({ ready: true, threadId, maintenanceThreadId: maintenance.threadId, affinity: configuration.affinity });
 }).catch(error => {
   setImmediate(() => { throw error; });
 });

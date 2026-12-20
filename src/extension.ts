@@ -17,7 +17,7 @@ import { SyncEngine } from './db/syncEngine';
 import { AgentConversation, RoadmapNode } from './db/types';
 import { buildFlowStatePayload, createFlowLoop, createFlowTrace, FlowLoopScoring, FlowLoopStatus, FlowRole, FlowTrace, matchesFlowLaunchIntent, readFlowTrace, saveFlowTrace, updateFlowTrace } from './flowStore';
 import { SolopreneurSidebarProvider } from './sidebarProvider';
-import { coordinateConversationLaunch, ConversationLaunchCoordination } from './conversationLaunchCoordinator';
+import { coordinateConversationLaunch, currentLaunchTerminal, ConversationLaunchCoordination } from './conversationLaunchCoordinator';
 import { confirmTimePlan, extractTimePlanDraft, readTimePlan, saveTimePlan, type TimePlanDraft } from './timePlan';
 import {
   claimDueScheduledTaskDatabase,
@@ -122,6 +122,7 @@ import {
   formatCliTestMessage,
   getAgentCliVersion,
   getAgentCliCandidates,
+  getAgentCliFamilyCandidates,
   getAgentCliFamily,
   getAgentProvider,
   getCliVersionArgs,
@@ -307,7 +308,16 @@ let extensionContextRef: vscode.ExtensionContext | null = null;
 async function coordinateExtensionConversationLaunch<TSnapshot, TTerminal, TTarget, TResult>(
   input: ConversationLaunchCoordination<TSnapshot, TTerminal, TTarget, TResult>
 ): Promise<TResult> {
-  if (typeof coordinateConversationLaunch === 'function') return coordinateConversationLaunch(input);
+  if (typeof coordinateConversationLaunch === 'function') return coordinateConversationLaunch({
+    ...input,
+    openTerminal: async snapshot => {
+      const terminal = await input.openTerminal(snapshot);
+      for (const entries of reservedAgentTerminalsByProject.values()) {
+        for (const entry of entries) if (entry.terminal === terminal) entry.coordinated = true;
+      }
+      return terminal;
+    }
+  });
   // The extension test harness replaces unlisted imports. Keep its isolated
   // dependency graph usable while production always uses the shared module.
   const snapshot = input.captureSnapshot();
@@ -720,6 +730,8 @@ function deleteAgentTerminalBinding(workspaceRoot: string, conversationId: numbe
   if (workspaceRoot && conversationId) agentTerminalBindings.delete(agentTerminalBindingKey(workspaceRoot, conversationId));
 }
 interface AgentTerminalRunTarget { workspaceRoot: string; globalDataPath: string; executionLogId: number; runId: string; generation: number; deliveryId?: string }
+const closingTerminalDeliveries = new Set<string>();
+const closedStartupTerminals = new WeakSet<vscode.Terminal>();
 const agentTerminalRunTargets = new Map<vscode.Terminal, AgentTerminalRunTarget>();
 interface ForegroundAgentTerminalSurface {
   pty: vscode.Pseudoterminal;
@@ -2331,7 +2343,7 @@ async function handleSharedWebviewAction(
             captureSnapshot: () => launchSnapshot,
             openTerminal: snapshot => observeLocalDiagnosticStage('conversation.continue.terminal', () => revealAgentStartupTerminal(context, terminalProjectRoot, 'continue', String(initiallySelectedConversation?.agentCli || request.agentCli || ''), '', snapshot.settings)),
             prepareRuntime: async snapshot => {
-              const target = await observeLocalDiagnosticStage('conversation.continue.project', () => captureRegisteredConversationLaunchTarget(context, terminalProjectRoot, snapshot));
+              const target = await observeLocalDiagnosticStage('conversation.continue.project', () => captureRegisteredConversationLaunchTarget(context, terminalProjectRoot, snapshot, true));
               if (!target) throw new Error('conversation_launch_target_unavailable');
               return target;
             },
@@ -7831,7 +7843,10 @@ function createAgentTerminal(
     }
   }
   const currentReservations = reservedAgentTerminalsByProject.get(workspaceRoot);
-  const reservedIndex = currentReservations?.findIndex((entry) => !entry.environmentSignature || entry.environmentSignature === environmentSignature) ?? -1;
+  const intended = typeof currentLaunchTerminal === 'function' ? currentLaunchTerminal() : undefined;
+  const reservedIndex = !conversationId ? -1 : currentReservations?.findIndex(entry =>
+    (intended ? entry.terminal === intended : !entry.coordinated)
+    && (!entry.environmentSignature || entry.environmentSignature === environmentSignature)) ?? -1;
   const reserved = reservedIndex >= 0 ? currentReservations?.splice(reservedIndex, 1)[0] : undefined;
   if (reserved) {
     if (!currentReservations?.length) {
@@ -8014,6 +8029,7 @@ async function deliverAgentTerminalInput(terminal: vscode.Terminal, text: string
 const reservedAgentTerminalsByProject = new Map<string, Array<{
   terminal: vscode.Terminal;
   environmentSignature?: string;
+  coordinated?: boolean;
 }>>();
 type AgentTerminalVisibilityRecorder = (
   status: 'start' | 'ok' | 'error',
@@ -8133,7 +8149,7 @@ async function revealAgentStartupTerminal(
       });
     }
     const reservations = reservedAgentTerminalsByProject.get(workspaceRoot) || [];
-    reservations.push({ terminal });
+    reservations.push({ terminal, coordinated: false });
     reservedAgentTerminalsByProject.set(workspaceRoot, reservations);
   } catch (error) {
     agentStartupTerminalPresentations.delete(terminal);
@@ -8435,6 +8451,15 @@ async function launchAgentConversationTerminal(input: {
       }
     };
     const terminalEnvironment = input.context ? await getOpenCodeTerminalEnvironment(input.context, input.agentCli, input.model, input.settings) : undefined;
+    const startup = typeof currentLaunchTerminal === 'function' ? currentLaunchTerminal() as vscode.Terminal | undefined : undefined;
+    if (!recordedTerminal && startup && closedStartupTerminals.has(startup)) {
+      await operation('stop_run', {
+        projectId: state.projectId, executionLogId: input.conversationId, generation,
+        expectedRevision: state.revision, expectedTurnId: state.turnId, reason: '用户已关闭当前对话终端。',
+        idempotencyKey: `run:${reference}:terminal-close:${state.turnId}`
+      });
+      return startup;
+    }
     let lastDeliveryFailure = 'terminal_delivery_failed';
     for (let attempt = 1; attempt <= 1; attempt++) {
       const terminal = recordedTerminal
@@ -8768,7 +8793,9 @@ async function handleAgentTerminalClosed(
   if (exitReason === vscode.TerminalExitReason.Shutdown) {
     return false;
   }
+  if (source?.deliveryId) closingTerminalDeliveries.add(source.deliveryId);
   for (const [workspaceRoot, reservations] of reservedAgentTerminalsByProject.entries()) {
+    for (const entry of reservations) if (entry.terminal.name === terminalName) closedStartupTerminals.add(entry.terminal);
     const remaining = reservations.filter((entry) => entry.terminal.name !== terminalName);
     if (remaining.length > 0) {
       reservedAgentTerminalsByProject.set(workspaceRoot, remaining);
@@ -9428,7 +9455,7 @@ async function handleContinueConversationTurn(
     }
     const session = getResumableSessionValue(binding);
     if (!session) throw new Error('尚未确认这段对话的原生会话，暂时无法接续。');
-    const agentCli = resolveAgentCli(session.cliPath, '');
+    const agentCli = resolveAgentCliWithinFamily(session.cliPath, '');
     if (session.provider !== getAgentProvider(agentCli) || path.resolve(session.workspaceRoot) !== path.resolve(continuationProject)) throw new Error('run_session_identity_mismatch');
     const head = binding!.revisions[binding!.headRevision - 1];
     const providerContext = [...binding!.revisions].reverse().find(revision => revision.providerContext)?.providerContext;
@@ -9597,7 +9624,7 @@ async function handleContinueNativeConversation(context: vscode.ExtensionContext
     }
     const session = getResumableSessionValue(binding);
     if (!session) throw new Error('尚未确认这段对话的原生会话，暂时无法接续。');
-    const agentCli = resolveAgentCli(session.cliPath, '');
+    const agentCli = resolveAgentCliWithinFamily(session.cliPath, '');
     if (session.provider !== getAgentProvider(agentCli) || path.resolve(session.workspaceRoot) !== path.resolve(workspaceRoot)) throw new Error('run_session_identity_mismatch');
     if (!commandExists(agentCli)) {
       const failureReason = `Agent CLI not found for continuation: ${session.cliPath}`;
@@ -9630,7 +9657,7 @@ async function handleContinueNativeConversation(context: vscode.ExtensionContext
         preSessionGitBackup: true,
         ...(providerContext ? { nativeResumeProviderContext: providerContext } : {}),
         launchSummary: ['Agent session reopened.', buildContinuationMetadataBlock(rootId, session.sessionId)].join('\n\n') }
-    }, { ...settings, globalDataPath }));
+    }, { ...settings, globalDataPath }, target?.runtimeReady));
     await observeLocalDiagnosticStage('conversation.continue.delivery', () => deliverOrdinaryConversation(context, prepared, settings));
     return;
   }
@@ -9778,9 +9805,9 @@ async function handleRoadmapRevision(
   const settings = target?.settings || getPersistedSettings(context);
   const globalDataPath = normalizeSolomapGlobalPath(workspaceRoot, target?.globalDataPath || settings.globalDataPath);
   const requestedAgentCli = (selectedAgentCli || settings.cliPath || 'agy').trim();
-  const agentCli = resolveAgentCli(requestedAgentCli, selectedAgentCli ? '' : settings.cliPath);
+  const agentCli = resolveAgentCliWithinFamily(requestedAgentCli, selectedAgentCli ? '' : settings.cliPath);
   if (!commandExists(agentCli)) {
-    const candidates = getAgentCliCandidates(requestedAgentCli, selectedAgentCli ? '' : settings.cliPath).join(', ');
+    const candidates = getAgentCliFamilyCandidates(requestedAgentCli, selectedAgentCli ? '' : settings.cliPath).join(', ');
     const failureReason = `Agent CLI not found. Tried: ${candidates}.`;
     await recordUndeliverableAgentRun(context, { workspaceRoot, nodeId: roadmapRevisionId, runKind: 'roadmap_revision',
       agentCli: requestedAgentCli || agentCli, selectedModel, userMessage: revisionRequest, failureCode: 'cli_not_found', failureReason,
@@ -9923,9 +9950,9 @@ async function handleRunSoloConversation(context: vscode.ExtensionContext, userM
   const settings = target?.settings || getPersistedSettings(context);
   const globalDataPath = normalizeSolomapGlobalPath(workspaceRoot, target?.globalDataPath || settings.globalDataPath);
   const requestedAgentCli = (selectedAgentCli || settings.cliPath || 'agy').trim();
-  const agentCli = resolveAgentCli(requestedAgentCli, selectedAgentCli ? '' : settings.cliPath);
+  const agentCli = resolveAgentCliWithinFamily(requestedAgentCli, selectedAgentCli ? '' : settings.cliPath);
   if (!commandExists(agentCli)) {
-    const candidates = getAgentCliCandidates(requestedAgentCli, selectedAgentCli ? '' : settings.cliPath).join(', ');
+    const candidates = getAgentCliFamilyCandidates(requestedAgentCli, selectedAgentCli ? '' : settings.cliPath).join(', ');
     const failureReason = `Agent CLI not found. Tried: ${candidates}.`;
     await recordUndeliverableAgentRun(context, { workspaceRoot, nodeId: soloConversationId, runKind: interactiveConversation ? 'solo' : 'solo_background',
       agentCli: requestedAgentCli || agentCli, selectedModel, userMessage: request, failureCode: 'cli_not_found', failureReason,
@@ -9966,9 +9993,10 @@ async function handleRunSoloConversation(context: vscode.ExtensionContext, userM
     buildSoloConversationPrompt(request, workspaceRoot, settings.globalPrompt, attachedFiles, globalDataPath, settings.enabledEnhancements, interactiveConversation)
   );
   const prepared = await observeLocalDiagnosticStage('conversation.runSolo.prepare', () => prepareOrdinaryConversation(context, { agentCli, selectedModel, prompt: conversationPrompt, globalPrompt: settings.globalPrompt, workspaceRoot, nodeId: soloConversationId, executionLogId: 0, userMessage: request, runKind: interactiveConversation ? 'solo' : 'solo_background', globalDataPath, taskPermissionMode: settings.taskPermissionMode || 'auto', nativeSessionId, launchIntentId: target?.launchIntentId || (occurrenceId ? `scheduled:${occurrenceId}` : undefined), metadata: { launchSummary: buildLaunchSummary(), captureRoadmapBackup: true, preSessionGitBackup: true, ...(target?.launchActionInputHash ? { uiLaunchActionHash: target.launchActionInputHash } : {}), ...runMetadata } }, settings, true));
-  await onPrepared?.();
-  postNodeConversations(soloConversationId, [], true, workspaceRoot);
-  return observeLocalDiagnosticStage('conversation.runSolo.delivery', () => deliverOrdinaryConversation(context, prepared, settings));
+  const receipt = onPrepared?.();
+  const delivery = observeLocalDiagnosticStage('conversation.runSolo.delivery', () => deliverOrdinaryConversation(context, prepared, settings));
+  const [executionLogId] = await Promise.all([delivery, receipt]);
+  return executionLogId;
 }
 
 async function getCurrentFlowTrace(projectPath: string): Promise<FlowTrace | null> {
@@ -10000,7 +10028,7 @@ async function startFlowRoleRun(
   const nodeId = buildFlowExecutionNodeId(input.flow.flowId, loop.loopId, input.role);
   const globalDataPath = normalizeSolomapGlobalPath(input.projectPath, input.globalDataPath || settings.globalDataPath);
   const requestedAgentCli = (input.selectedAgentCli || input.flow.source.selectedAgentCli || settings.cliPath || 'agy').trim();
-  const agentCli = resolveAgentCli(requestedAgentCli, input.selectedAgentCli ? '' : settings.cliPath);
+  const agentCli = resolveAgentCliWithinFamily(requestedAgentCli, input.selectedAgentCli ? '' : settings.cliPath);
   if (!commandExists(agentCli)) {
     const failureReason = `Flow Agent CLI not found: ${requestedAgentCli || agentCli}`;
     await recordUndeliverableAgentRun(context, { workspaceRoot: input.projectPath, nodeId, runKind: `flow_${input.role}`,
@@ -10360,10 +10388,10 @@ async function handleRunAgent(
   const globalDataPath = normalizeSolomapGlobalPath(workspaceRoot, target?.globalDataPath || settings.globalDataPath);
   const configuredCliPath = settings.cliPath;
   const requestedAgentCli = (selectedAgentCli || node.agentCli || configuredCliPath || 'agy').trim();
-  const agentCli = resolveAgentCli(requestedAgentCli, selectedAgentCli ? '' : configuredCliPath);
+  const agentCli = resolveAgentCliWithinFamily(requestedAgentCli, selectedAgentCli ? '' : configuredCliPath);
 
   if (!commandExists(agentCli)) {
-    const candidates = getAgentCliCandidates(requestedAgentCli, selectedAgentCli ? '' : configuredCliPath).join(', ');
+    const candidates = getAgentCliFamilyCandidates(requestedAgentCli, selectedAgentCli ? '' : configuredCliPath).join(', ');
     const failureReason = `Agent CLI not found. Tried: ${candidates}.`;
     await projectSyncEngine.updateNode(nodeId, { status: 'Failed', completedAt: '' });
     refreshSidebarProjectCards(workspaceRoot);
@@ -12335,12 +12363,16 @@ async function reconcileRestoredAgentTerminalOwners(
   records: Array<{ reference: string; runId?: string; generation?: number; status: Record<string, any> }>
 ): Promise<void> {
   let owner: Awaited<ReturnType<typeof getAgentRunDeliveryOwner>> | undefined;
+  const activeDeliveries = new Set(records.map(record => String(record.status.terminalDeliveryId || '')));
+  for (const id of closingTerminalDeliveries) if (!activeDeliveries.has(id)) closingTerminalDeliveries.delete(id);
   for (const record of records) {
     let status = record.status;
     const terminalName = String(status.terminalName || '');
     const terminalDeliveryId = String(status.terminalDeliveryId || '');
     const workspaceRoot = String(status.workspaceRoot || '');
-    if (status.interactiveSession !== true || status.interactiveSessionClosed === true || status.deliveryPending === true
+    const closing = () => status.stopRequested === true || status.interactiveSessionClosed === true
+      || closingTerminalDeliveries.has(terminalDeliveryId) || extensionHostDeactivating;
+    if (status.interactiveSession !== true || closing() || status.deliveryPending === true
       || !terminalName || !terminalDeliveryId || !workspaceRoot) continue;
     const endpoint = status.terminalReconnect as ForegroundTerminalReconnectEndpoint | undefined;
     const reconnectable = endpoint?.protocol === 1 && endpoint.host === '127.0.0.1'
@@ -12415,6 +12447,7 @@ async function reconcileRestoredAgentTerminalOwners(
     let replayedBytes = 0;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const replay = await client.readLogTailInfo(record.reference, 'output', 1024 * 1024);
+      if (closing()) break;
       replayedBytes = replay.bytes.length;
       bridge = new ReconnectedForegroundAgentTerminalBridge(endpoint!, replay.bytes, replay.totalBytes);
       reconnectTrace.record('terminal.reconnect.connect', 'start', 0, undefined,
@@ -12436,6 +12469,7 @@ async function reconcileRestoredAgentTerminalOwners(
       }
     }
     if (!bridge?.isRunning) continue;
+    if (closing()) { bridge.detachForHostReload(); continue; }
     const inputMode = String(status.agentInputMode || 'prompt_turn') as ForegroundTerminalInputMode;
     const existingSurface = matchingTerminal ? foregroundAgentTerminalSurfaces.get(matchingTerminal) : undefined;
     const restored = matchingTerminal && existingSurface

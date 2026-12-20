@@ -239,6 +239,9 @@ test('a refreshed Extension Host recreates a missing terminal on the same authen
     claimTerminalOwner: async () => status,
     readLogTailInfo: async () => ({ bytes: Buffer.from('replay'), totalBytes: 6 })
   };
+  await extension.reconcile(client, [{ reference: 'closing', runId: endpoint.runId, generation: endpoint.generation,
+    status: { ...status, stopRequested: true } }]);
+  assert.equal(created, undefined, 'a live runner awaiting shutdown must not recreate a terminal');
   await extension.reconcile(client, [{ reference: 'reconnect-reference', runId: endpoint.runId, generation: endpoint.generation, status }]);
   assert.equal(created.name, 'SoloMap: restored');
   const rendered = [];
@@ -1519,6 +1522,47 @@ test('project switching during historical reads cannot continue or display the o
   }
 });
 
+test('an unavailable Codex cannot silently launch the configured AGY', async () => {
+  const failures = [];
+  const extension = loadCompiledModule('out/extension.js', `
+    module.exports.run = async failures => {
+      activeProjectRoot = '/isolated/project';
+      getPersistedSettings = () => ({ cliPath: 'agy', globalDataPath: '/isolated/data' });
+      ensureTaskRuntimeReady = async () => {};
+      agentCli_1.resolveAgentCli = () => 'agy';
+      agentCli_1.commandExists = value => value === 'agy';
+      agentCli_1.ensureAgentTaskAutomation = () => { throw new Error('unexpected agent launch'); };
+      recordUndeliverableAgentRun = async (_, input) => failures.push(input);
+      postNodeConversations = () => {};
+      vscode.window.showErrorMessage = () => {};
+      return handleRunSoloConversation({}, 'Start now', 'codex');
+    };
+  `);
+  assert.equal(await extension.run(failures), 0);
+  assert.equal(failures[0].agentCli, 'codex');
+  assert.doesNotMatch(failures[0].failureReason, /agy/);
+});
+
+test('concurrent launches retain the terminal they opened even when preparation finishes in reverse', async () => {
+  const extension = loadCompiledModule('out/extension.js', `
+    vscode.window.createTerminal = options => ({name: options.name, show() {}, dispose() {}});
+    module.exports.run = (id, wait) => coordinateExtensionConversationLaunch({
+      captureSnapshot: () => ({}),
+      openTerminal: () => revealAgentStartupTerminal(undefined, '/same-project', 'solo'),
+      prepareRuntime: async () => { await wait; return {}; },
+      execute: async ({terminal}) => [terminal, createAgentTerminal('/same-project', 'solo', id, undefined, true)]
+    });
+  `, { './conversationLaunchCoordinator': require('../out/conversationLaunchCoordinator.js') });
+  let release;
+  const first = extension.run(1, new Promise(resolve => { release = resolve; }));
+  const [secondOpened, secondDelivered] = await extension.run(2, Promise.resolve());
+  release();
+  const [firstOpened, firstDelivered] = await first;
+  assert.notEqual(firstOpened, secondOpened);
+  assert.equal(secondOpened, secondDelivered);
+  assert.equal(firstOpened, firstDelivered);
+});
+
 test('new Solo launch opens its terminal while a full history refresh is pending', async () => {
   const { UnifiedDataStore } = require('../out/db/unifiedDataStore.js');
   const { createRuntimeDataOperations } = require('./runtime-data-fixture.cjs');
@@ -2420,7 +2464,7 @@ test('conversation launch delivery retries the same durable action until the hos
   const { getSharedWebviewRuntimeScript } = require(path.join(projectRoot, 'out/webviewSharedRuntime.js'));
   const timers = [];
   const sandbox = { globalThis: {
-    setTimeout(callback) { const timer = { callback, active: true, unref() { this.unrefed = true; } }; timers.push(timer); return timer; },
+    setTimeout(callback, delay) { const timer = { callback, delay, active: true, unref() { this.unrefed = true; } }; timers.push(timer); return timer; },
     clearTimeout(timer) { timer.active = false; }
   } };
   vm.runInNewContext(getSharedWebviewRuntimeScript(), sandbox);
@@ -2432,6 +2476,9 @@ test('conversation launch delivery retries the same durable action until the hos
   assert.equal(timers[0].unrefed, true);
   timers[0].callback();
   assert.equal(posted.length, 2);
+  assert.equal(timers[1].delay, 10000);
+  for (let i = 0; i < 6; i++) timers.at(-1).callback();
+  assert.equal(timers.at(-1).delay, 60000);
   assert.deepEqual(posted[1], posted[0]);
   sandbox.globalThis.SoloMapWebview.acknowledgeMessage(message.launchActionId);
   assert.equal(timers.at(-1).active, false);
@@ -3081,7 +3128,7 @@ test('native continuation keeps an independent project target while the visible 
   assert.match(actionBody, /captureRegisteredConversationLaunchSnapshot\(context, terminalProjectRoot\)/);
   assert.match(actionBody, /coordinateExtensionConversationLaunch\(\{/);
   assert.match(actionBody, /openTerminal: snapshot =>[\s\S]*?revealAgentStartupTerminal\(context, terminalProjectRoot/);
-  assert.match(actionBody, /prepareRuntime: async snapshot =>[\s\S]*?captureRegisteredConversationLaunchTarget\(context, terminalProjectRoot, snapshot\)/);
+  assert.match(actionBody, /prepareRuntime: async snapshot =>[\s\S]*?captureRegisteredConversationLaunchTarget\(context, terminalProjectRoot, snapshot, true\)/);
   assert.match(actionBody, /handleContinueNativeConversation\(context, nodeId, conversationId, target\)/);
   assert.match(actionBody, /releaseTarget: target => target\.engine\?\.close\(\)/);
   assert.match(handlerBody, /target\?: AgentLaunchTarget/);
