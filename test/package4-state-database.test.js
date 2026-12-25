@@ -1270,3 +1270,27 @@ test('runtime does not need an unused settings projection to settle legacy Teleg
   assert.deepEqual(await operations({operation:'import_legacy_telegram_conversations',input}),{settled:true,imported:true});
   assert.deepEqual(f.store.readHostSettings({namespace:'telegram',ownerScope:'global'}).items[0].value,ids);
 });
+
+test('scheduled renewals preserve the live lease without growing the event history or reversing a pause', () => {
+  const value = fixture();
+  try {
+    const store = value.store, runtimeId = 'scheduled';
+    const { generation, instanceId } = store.registerRuntimeInstance({ runtimeId, pid: process.pid, processStartedAt: 1000,
+      status: 'running', buildId: 'build', heartbeatAt: 1000, idempotencyKey: 'schedule-register' });
+    const counts = () => ['requests','events','contents','object_revisions'].map(table => store.rows('SELECT count(*) AS n FROM '+table)[0].n);
+    const before = counts();
+    const renew = heartbeatAt => store.heartbeatRuntimeInstance({ runtimeId, generation, heartbeatAt, status: 'running',
+      renewLease: true, idempotencyKey: 'runtime-heartbeat:scheduled:running:' + heartbeatAt });
+    for (let i = 1; i <= 120; i++) assert.equal(renew(1000+i*30000).expiresAt, 91000+i*30000);
+    assert.deepEqual(counts(), before);
+    assert.equal(store.rows('SELECT heartbeat_at FROM runtime_instances WHERE id=?',[instanceId])[0].heartbeat_at, 3601000);
+    assert.equal(store.rows('SELECT expires_at FROM leases WHERE owner_runtime_id=?',[instanceId])[0].expires_at, 3691000);
+    const pause = { runtimeId, generation, status:'paused', heartbeatAt:3610000, idempotencyKey:'pause-scheduled' };
+    const receipt = store.heartbeatRuntimeInstance(pause);
+    assert.ok(counts()[1] > before[1]);
+    assert.deepEqual(store.heartbeatRuntimeInstance(pause), receipt);
+    renew(3601000);
+    assert.equal(store.rows('SELECT status FROM runtime_instances WHERE id=?',[instanceId])[0].status, 'paused');
+    assert.equal(store.rows('SELECT expires_at FROM leases WHERE owner_runtime_id=?',[instanceId])[0].expires_at, 3700000);
+  } finally { closeFixture(value); }
+});

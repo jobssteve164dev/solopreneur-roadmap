@@ -230,3 +230,45 @@ test('real checkpoint writes wake the existing Supervisor channel without leavin
   let timer;
   try{await Promise.race([domains.close(),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('checkpoint left an unconsumed maintenance drain')),3000);})]);}finally{clearTimeout(timer);}
 });
+
+test('offline compact uses a single candidate and publishes the latest committed history', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),'solomap-offline-shrink-'));
+  const setup = new UnifiedDataStore(root), databaseId = setup.databaseId;
+  const memory = setup.write({kind:'memory',action:'create',scope:null,idempotencyKey:'before-compact',
+    data:{category:'inbox',title:'Memory',status:'captured',content:'first'}});
+  setup.db.run('CREATE TABLE fixture_space(id INTEGER PRIMARY KEY, payload BLOB)');
+  setup.db.run('INSERT INTO fixture_space VALUES(1,zeroblob(8388608))');
+  setup.db.run('UPDATE fixture_space SET payload=NULL WHERE id=1');
+  setup.close();
+  const domains = await RuntimeDataExecutionDomains.start({root,databaseId});
+  let closed = false;
+  t.after(async()=>{if (!closed) await domains.close();removeOwnedEntry(root,root);});
+  await domains.operations({operation:'write',input:{kind:'memory',action:'patch',scope:null,objectId:memory.objectId,
+    expectedRevision:memory.revision,idempotencyKey:'before-offline',data:{content:'latest'}}});
+  await assert.rejects(domains.operations({operation:'maintain_database_storage',
+    input:{compact:true,offline:true,idempotencyKey:'offline-compact'}}),/database_generation_cutover/);
+  const parent=path.join(root,'database-generations');
+  const dirs=fs.readdirSync(parent).filter(name=>fs.existsSync(path.join(parent,name,'solomap.db')));
+  assert.equal(dirs.length,1);
+  const directory=path.join(parent,dirs[0]);
+  assert.equal(fs.existsSync(path.join(directory,'baseline.db')),false);
+  const reader=new UnifiedDataStore(directory,'local-runtime',{readOnly:true});
+  try {
+    assert.equal(reader.read(memory.objectId,1).data.content,'first');
+    assert.equal(reader.read(memory.objectId).data.content,'latest');
+    assert.equal(reader.readCommittedDatabaseCompaction('offline-compact').integrity,'ok');
+  } finally {reader.close();}
+  await domains.close();
+  closed = true;
+  const {recoverPendingDatabaseGenerationCutover}=require('../out/databaseGeneration.js');
+  const activated=recoverPendingDatabaseGenerationCutover(root);
+  assert.equal(activated.state,'complete');
+  assert.ok(activated.result.beforeBytes - activated.result.afterBytes > 8000000);
+  t.diagnostic('offline bytes '+activated.result.beforeBytes+' -> '+activated.result.afterBytes);
+  const current=UnifiedDataStore.open(root,databaseId);
+  try {
+    assert.equal(current.read(memory.objectId).data.content,'latest');
+    assert.deepEqual(current.readCommittedDatabaseCompaction('offline-compact'),activated.result);
+    assert.equal(recoverPendingDatabaseGenerationCutover(root),null);
+  } finally {current.close();}
+});

@@ -1186,8 +1186,11 @@ port.on('message', async (message: { id?: number; operation?: string; input?: Co
     }
     if (message.operation === 'build_compact_database_generation') {
       const candidateDir = verifiedGenerationDirectory(String(message.candidateDir || ''));
-      const identity = message.value as { device: string; inode: string };
-      const result = createCompactDatabaseCandidate({ candidateDir, databaseId: String(configuration.databaseId || ''), ...identity });
+      const identity = message.value as { device: string; inode: string; offline?: boolean };
+      if (identity.offline && (!configuration.generation || !configuration.root)) throw new Error('database_generation_writer_required');
+      const result = createCompactDatabaseCandidate({ candidateDir, databaseId: String(configuration.databaseId || ''),
+        device: identity.device, inode: identity.inode,
+        fencedSource: identity.offline ? path.join(configuration.root!, 'solomap.db') : undefined });
       if (configuration.generation) {
         const candidate = UnifiedDataStore.open(candidateDir, configuration.databaseId);
         try { candidate.prepareDatabaseGenerationForeignKeyIndexes(); candidate.prepareDatabaseGenerationOrderingFloors(); candidate.verifyDatabaseGeneration(); retainGenerationCandidate(candidate); }

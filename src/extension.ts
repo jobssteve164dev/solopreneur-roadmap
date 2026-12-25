@@ -647,14 +647,19 @@ async function runDurablePortableOperation<T>(context: vscode.ExtensionContext, 
     && item.intent === crypto.createHash('sha256').update(JSON.stringify({ root, operation, input })).digest('hex'));
   let retainedEntry = await claimDatabasePortableOperation(context, root, operation, input, legacy?.id);
   if (legacy && retainedEntry.status === 'completed') retainedEntry = await claimDatabasePortableOperation(context, root, operation, input);
-  const initialRuntimeId = operation === 'import_project' ? readRuntimeState(root)?.runtimeId || '' : '';
-  let result: T;
+  const result = await sendDatabaseOperation<T>(context, root, operation, { ...retainedEntry.input, idempotencyKey: `portable-operation:${retainedEntry.id}` });
+  await completeDatabasePortableOperation(root, retainedEntry);
+  return result;
+}
+
+async function sendDatabaseOperation<T>(context: vscode.ExtensionContext, root: string, operation: PortableOperationName | 'maintain_database_storage', input: Record<string, unknown>): Promise<T> {
+  const switchesDatabase = operation === 'import_project' || operation === 'maintain_database_storage';
+  const initialRuntimeId = switchesDatabase ? readRuntimeState(root)?.runtimeId || '' : '';
   for (;;) {
     try {
-      result = await sendRuntimeDataRequest<T>(root, { operation, input: { ...retainedEntry.input, idempotencyKey: `portable-operation:${retainedEntry.id}` } });
-      break;
+      return await sendRuntimeDataRequest<T>(root, { operation, input });
     } catch (error) {
-      if (operation !== 'import_project' || !String((error as Error)?.message || error).includes('database_generation_cutover')) throw error;
+      if (!switchesDatabase || !String((error as Error)?.message || error).includes('database_generation_cutover')) throw error;
       const deadline = Date.now() + 120_000;
       let transitionError: unknown;
       while (Date.now() < deadline) {
@@ -676,8 +681,31 @@ async function runDurablePortableOperation<T>(context: vscode.ExtensionContext, 
       }
     }
   }
-  await completeDatabasePortableOperation(root, retainedEntry);
-  return result;
+}
+
+async function compactDatabase(context: vscode.ExtensionContext, root: string, assertCurrent: (root: string) => void): Promise<void> {
+  const action = '开始压缩';
+  const choice = await vscode.window.showWarningMessage(
+    '压缩期间 SoloMap 将暂停写入并重启后台服务。请在任务结束后操作。', { modal: true }, action);
+  if (choice !== action) return;
+  await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: '正在压缩 SoloMap 数据库…' }, async () => {
+    try {
+      assertCurrent(root);
+      await ensureHealthyAutonomousRuntime({ extensionPath: context.extensionPath, globalDataPath: root });
+      assertCurrent(root);
+      const result = await sendDatabaseOperation<import('./databaseGeneration.js').DatabaseCompactionResult>(
+        context, root, 'maintain_database_storage', { compact: true, offline: true, idempotencyKey: crypto.randomUUID() });
+      assertCurrent(root);
+      if (!result.compacted || result.integrity !== 'ok') throw new Error('database_compact_candidate_invalid');
+      const size = (bytes: number) => (bytes / 1048576).toLocaleString(undefined, { maximumFractionDigits: 1 });
+      void vscode.window.showInformationMessage(`压缩完成，数据库由 ${size(result.beforeBytes)} MiB 变为 ${size(result.afterBytes)} MiB。`);
+    } catch (error) {
+      const space = /database_generation_insufficient_space:required=(\d+):available=(\d+)/.exec(String(error));
+      if (!space) throw error;
+      const missing = Math.ceil((Number(space[1]) - Number(space[2])) / 1048576);
+      void vscode.window.showErrorMessage(`磁盘空间不足，还需腾出 ${missing.toLocaleString()} MiB 才能压缩。数据库未切换。`);
+    }
+  });
 }
 
 async function recoverDurablePortableOperations(context: vscode.ExtensionContext, currentRoot: string): Promise<void> {
@@ -827,6 +855,8 @@ export async function activate(context: vscode.ExtensionContext) {
   const assertRuntimeRootCurrent = (root: string) => {
     if (runtimeRoot() !== root) throw new Error('data_root_changed_during_action');
   };
+  context.subscriptions.push(vscode.commands.registerCommand('solopreneur.compactDatabase',
+    () => compactDatabase(context, runtimeRoot(), assertRuntimeRootCurrent)));
   context.subscriptions.push(vscode.commands.registerCommand('solopreneur.backupDatabase', async () => {
     const root = runtimeRoot();
     const destination = await vscode.window.showSaveDialog({ title: 'Back up all SoloMap data', filters: { 'SQLite database': ['db'] }, saveLabel: 'Back Up' });

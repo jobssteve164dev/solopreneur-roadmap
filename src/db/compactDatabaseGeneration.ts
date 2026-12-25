@@ -5,13 +5,13 @@ import { DiskDatabase } from './diskDatabase.js';
 import { syncSnapshotDirectoryChain } from './pinnedDatabaseSnapshot.js';
 import { orderedRecordSequences } from './orderedRecordSequences.js';
 
-/** Run only off the Writer, against a generation's already-owned baseline. */
-export function createCompactDatabaseCandidate(input: { candidateDir: string; databaseId: string; device: string; inode: string }): { beforeBytes: number; afterBytes: number } {
+/** Run only off the Writer, against the owned baseline or a write-fenced source. */
+export function createCompactDatabaseCandidate(input: { candidateDir: string; databaseId: string; device: string; inode: string; fencedSource?: string }): { beforeBytes: number; afterBytes: number } {
   const directory = path.resolve(input.candidateDir);
   const parent = fs.openSync(directory, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY || 0) | (fs.constants.O_NOFOLLOW || 0));
   const identity = fs.fstatSync(parent, { bigint: true });
   const descriptorPath = (descriptor: number, fallback: string): string => process.platform === 'linux' ? `/proc/self/fd/${descriptor}` : process.platform === 'darwin' ? `/dev/fd/${descriptor}` : fallback;
-  const stableParent = descriptorPath(parent, directory), baseline = path.join(stableParent, 'baseline.db'), destination = path.join(stableParent, 'solomap.db');
+  const stableParent = descriptorPath(parent, directory), baseline = input.fencedSource || path.join(stableParent, 'baseline.db'), destination = path.join(stableParent, 'solomap.db');
   let stage: string | undefined, staged: string | undefined, stageDescriptor: number | undefined, fileDescriptor: number | undefined;
   let ownedStage: fs.BigIntStats | undefined, ownedFile: fs.BigIntStats | undefined;
   let published = false, complete = false;
@@ -35,12 +35,14 @@ export function createCompactDatabaseCandidate(input: { candidateDir: string; da
     staged = path.join(descriptorPath(stageDescriptor, stage), 'solomap.db');
     fileDescriptor = fs.openSync(staged, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0), 0o600);
     ownedFile = fs.fstatSync(fileDescriptor, { bigint: true });
-    const source = new DiskDatabase(baseline, { journalMode: 'DELETE' });
+    const source = new DiskDatabase(baseline, input.fencedSource ? { readOnly: true } : { journalMode: 'DELETE' });
     let committedSequence: number, migrationVersion: number;
     try {
       if (source.exec("SELECT value FROM database_meta WHERE key='database_id'")[0]?.values[0]?.[0] !== input.databaseId) throw new Error('database_compact_identity_mismatch');
       committedSequence = Number(source.exec('SELECT COALESCE(MAX(sequence),0) FROM events')[0].values[0][0]);
       migrationVersion = Number(source.exec('SELECT COALESCE(MAX(version),0) FROM schema_migrations')[0].values[0][0]);
+      // The native handle stays read-only. SQLite needs permission to write the new file.
+      if (input.fencedSource) source.run('PRAGMA query_only=OFF');
       source.run('VACUUM INTO ?', [staged]);
     } finally { source.close(); }
     if (!same(baseline, baselineIdentity) || !same(staged, ownedFile)) throw new Error('database_compact_file_changed');

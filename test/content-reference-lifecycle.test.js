@@ -155,3 +155,26 @@ test('reference queue skips the historical interval and keeps FIFO across ready 
     assert.equal(store.commitStorageReferenceBatch(batch).applied, true);
   }
 });
+
+test('history verifies small records together and never skips a changed or linked record', t => {
+  const store = fixture(t);
+  const ids = Array.from({length: 36},(_,i)=>store.putContent(JSON.stringify({sequence:i}))).sort();
+  store.db.run("UPDATE content_lifecycle_reference_progress SET cursor='',upper_id=?,prefer_pending=0 WHERE id=1",[ids.at(-1)]);
+  for (const id of ids) store.db.run('DELETE FROM content_lifecycle_reference_pending WHERE content_id=?',[id]);
+  const cursor = () => store.rows('SELECT cursor FROM content_lifecycle_reference_progress')[0].cursor;
+  const plan = store.prepareStorageReferenceBatch(16);
+  store.db.run('UPDATE contents SET data=data WHERE id=?',[ids[5]]);
+  store.commitStorageReferenceBatch(plan);
+  assert.ok(cursor() < ids[5]);
+  drain(store);
+  assert.equal(cursor(),ids.at(-1));
+  store.db.run("UPDATE content_lifecycle_reference_progress SET cursor='',prefer_pending=0 WHERE id=1");
+  const batch = store.prepareStorageReferenceBatch(16);
+  assert.ok(store.commitStorageReferenceBatch(batch).applied);
+  assert.equal(cursor(),ids[15]);
+  const bytes=Buffer.from(JSON.stringify({contentId:ids[0]}));
+  store.db.run('UPDATE contents SET sha256=?,byte_length=?,stored_byte_length=?,data=? WHERE id=?',
+    [require('node:crypto').createHash('sha256').update(bytes).digest('hex'),bytes.length,bytes.length,bytes,ids[19]]);
+  drain(store);
+  assert.equal(store.rows('SELECT target_id FROM content_lifecycle_edges WHERE source_id=?',[ids[19]])[0].target_id,ids[0]);
+});

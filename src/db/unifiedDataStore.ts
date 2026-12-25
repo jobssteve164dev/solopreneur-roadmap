@@ -241,6 +241,7 @@ interface ContentReferencePublicationFlight {
   summary: Readonly<ContentReferenceSummary>; promise: Promise<void>;
 }
 export interface StorageReferenceBatch {
+  verifiedLeaves?: Array<{ id: string; sha256: string }>;
   revision: number; sourceId?: string; sha256?: string; queueVersion?: string; generation?: number; ready?: boolean;
   offset: number; total: number; scanCursor: string | null; targets: string[]; prune: string[];
   complete: boolean; pending: boolean; error?: string;
@@ -256,6 +257,8 @@ export interface DatabaseSnapshotFence {
 export interface DatabaseImportOrderBinding { projectId: string; sourceHash: string; requestKey: string }
 interface ImportedRecordOrderPlan { id: string; table: string; maximum: number }
 export interface StorageColdBatch {
+  logCursor?: number;
+  expiredDiagnostic?: { sequence: number; kind: string; occurredAt: string };
   faults: Array<{ id: string; sha256: string; encoding: string; storedData: Uint8Array; error: string }>;
   verified: Array<{ id: string; sha256: string; encoding: string; storedData: Uint8Array }>;
   revision: number; dirtyReceipts: Array<{ id: string; contentId: string }>; dirty: Array<{ id: string; sha256: string }>;
@@ -843,7 +846,7 @@ const flowRoleChanged=Symbol('flow_role_preparation_changed');
 const agentLaunchChanged=Symbol('agent_launch_preparation_changed');
 const dataWriteReferenceChanged=Symbol('data_write_reference_changed');
 /** Called in Maintenance Compute, before the Actor stages any payload bytes. */
-export function prepareContentPublication(input: ContentPublicationInput): PreparedContentPublication {
+export function prepareContentPublication(input: ContentPublicationInput, compressSmallLog = false): PreparedContentPublication {
   const bytes = typeof input.bytes === 'string' ? Buffer.from(input.bytes, input.transportEncoding === 'base64' ? 'base64' : 'utf8')
     : Buffer.from(input.bytes.buffer as ArrayBuffer, input.bytes.byteOffset, input.bytes.byteLength);
   if (input.transportEncoding === 'base64' && bytes.toString('base64') !== input.bytes) throw new Error('content_source_encoding_invalid');
@@ -856,7 +859,7 @@ export function prepareContentPublication(input: ContentPublicationInput): Prepa
       if (Buffer.from(text).equals(bytes)) jsonHash = digest(JSON.stringify(JSON.parse(text.replace(/^\uFEFF/, ''))));
     } catch { /* Preserve invalid source bytes without inventing a JSON version. */ }
   }
-  return { content: prepareContentForStorage(bytes, input.mimeType, input.encoding), summary, ...(input.jsonVersion ? { jsonHash } : {}),
+  return { content: prepareContentForStorage(bytes, input.mimeType, input.encoding, compressSmallLog), summary, ...(input.jsonVersion ? { jsonHash } : {}),
     ...(input.intent === undefined ? {} : { intentHash: digest(canonical(input.intent)) }) };
 }
 
@@ -894,7 +897,7 @@ function sameUnorderedRecords(left: unknown[], right: unknown[]): boolean {
   return canonical(normalize(left)) === canonical(normalize(right));
 }
 function digest(data: Uint8Array | string): string { return crypto.createHash('sha256').update(data).digest('hex'); }
-export function prepareContentForStorage(data: Uint8Array, mimeType: string, encoding: string): PreparedStoredContent {
+export function prepareContentForStorage(data: Uint8Array, mimeType: string, encoding: string, compressSmallLog = false): PreparedStoredContent {
   const bytes = Buffer.from(data.buffer as ArrayBuffer, data.byteOffset, data.byteLength);
   const sha256 = digest(bytes);
   if (bytes.length > 65536) {
@@ -911,7 +914,7 @@ export function prepareContentForStorage(data: Uint8Array, mimeType: string, enc
     return { sha256, mimeType, encoding: `chunked:${encoding}`, byteLength: bytes.length, storedByteLength: storedOffset,
       data: Buffer.alloc(0), chunkIndexJson: canonical(index), chunks };
   }
-  const compressed = bytes.length >= 16384 ? gzipSync(bytes, { level: 1 }) : bytes;
+  const compressed = bytes.length >= (compressSmallLog ? 512 : 16384) ? gzipSync(bytes, { level: 1 }) : bytes;
   const stored = compressed.length < bytes.length * 0.9 ? compressed : bytes;
   return { sha256, mimeType, encoding: stored === bytes ? encoding : `gzip:${encoding}`, byteLength: bytes.length,
     storedByteLength: stored.length, data: Buffer.from(stored), chunkIndexJson: null, chunks: [] };
@@ -1195,6 +1198,7 @@ export class UnifiedDataStore {
   private storageGc?: ContentLifecycleGc;
   private storageRepair?: ContentLifecycleRepair;
   private storageLifecyclePhase = 0;
+  private readonly diagnosticScan = { operation: 0, error: 0 };
   private storageByproductsPreferCleanup = false;
   private storageAuditRecovery?: { cursor: number; upper: number; done: boolean };
   private readonly liveStorageMaintenanceIds = new Set<string>();
@@ -1425,14 +1429,16 @@ export class UnifiedDataStore {
     if (row.input_hash !== digest(canonical({ compact: true }))) throw new Error('idempotency_conflict');
     return JSON.parse(this.requestResult(row).toString('utf8')) as DatabaseCompactionResult;
   }
-  public assertDatabaseGenerationCapacity(compact: boolean): { availableBytes: number; requiredBytes: number } {
+  public assertDatabaseGenerationCapacity(compact: boolean, offline = false): { availableBytes: number; requiredBytes: number } {
     const allocatedBytes = Number(this.rows('PRAGMA page_count')[0].page_count) * Number(this.rows('PRAGMA page_size')[0].page_size);
     const usedBytes = allocatedBytes - Number(this.rows('PRAGMA freelist_count')[0].freelist_count) * Number(this.rows('PRAGMA page_size')[0].page_size);
     const space = (fs as typeof fs & { statfsSync(target: string): { bavail: number | bigint; bsize: number | bigint } }).statfsSync(this.root);
     const availableBytes = Number(space.bavail) * Number(space.bsize);
     const candidateBytes = compact ? usedBytes : 0;
     const walAllowance = Math.max(allocatedBytes, this.databaseStorageFileSizes().walBytes);
-    const requiredBytes = allocatedBytes + candidateBytes + walAllowance + Math.max(512 * 1024 * 1024, Math.ceil((allocatedBytes + candidateBytes) / 10));
+    const requiredBytes = offline && compact
+      ? candidateBytes + Math.max(512 * 1024 * 1024, Math.ceil(candidateBytes / 10))
+      : allocatedBytes + candidateBytes + walAllowance + Math.max(512 * 1024 * 1024, Math.ceil((allocatedBytes + candidateBytes) / 10));
     if (availableBytes < requiredBytes) throw new Error(`database_generation_insufficient_space:required=${requiredBytes}:available=${availableBytes}`);
     return { availableBytes, requiredBytes };
   }
@@ -9534,9 +9540,31 @@ export class UnifiedDataStore {
     return JSON.parse(String(this.read(receipt.objectId, receipt.revision).data.content));
   }
 
-  public heartbeatRuntimeInstance(input: { runtimeId: string; generation: number; status: 'running' | 'paused' | 'stopped' | 'failed'; heartbeatAt?: number; leaseMs?: number; idempotencyKey: string }): { instanceId: string; generation: number; expiresAt: number } {
+  public heartbeatRuntimeInstance(input: { runtimeId: string; generation: number; status: 'running' | 'paused' | 'stopped' | 'failed'; renewLease?: boolean; heartbeatAt?: number; leaseMs?: number; idempotencyKey: string }): { instanceId: string; generation: number; expiresAt: number } {
     const heartbeatAt = input.heartbeatAt ?? Date.now(), leaseMs = input.leaseMs ?? 90_000;
     if (!input.runtimeId || !Number.isInteger(input.generation) || input.generation < 1 || !['running', 'paused', 'stopped', 'failed'].includes(input.status) || !input.idempotencyKey) throw new Error('invalid_runtime_heartbeat');
+    // Periodic ticks only advance a live lease. Status changes use the audited command below.
+    if (input.renewLease && input.leaseMs === undefined && Number.isSafeInteger(input.heartbeatAt)
+      && (input.status === 'running' || input.status === 'paused')
+      && input.idempotencyKey === `runtime-heartbeat:${input.runtimeId}:${input.status}:${heartbeatAt}`) {
+      return this.transaction(() => {
+        const owner = this.rows(`SELECT i.id,i.status,i.heartbeat_at,l.generation FROM runtime_instance_bindings b
+          JOIN runtime_instances i ON i.id=b.instance_id LEFT JOIN leases l ON l.owner_runtime_id=i.id AND l.purpose='runtime-owner'
+          WHERE b.runtime_id=?`, [input.runtimeId])[0];
+        if (!owner) throw new Error('runtime_instance_missing');
+        if (Number(owner.generation) !== input.generation) throw new Error('runtime_lease_lost');
+        const instanceId = String(owner.id), expiresAt = heartbeatAt + leaseMs;
+        if (heartbeatAt > Number(owner.heartbeat_at)) {
+          if (owner.status !== input.status) {
+            const { renewLease, ...transition } = input;
+            return this.heartbeatRuntimeInstance(transition);
+          }
+          this.db.run('UPDATE runtime_instances SET heartbeat_at=? WHERE id=?', [heartbeatAt, instanceId]);
+          this.db.run("UPDATE leases SET expires_at=? WHERE owner_runtime_id=? AND purpose='runtime-owner' AND generation=?", [expiresAt, instanceId, input.generation]);
+        }
+        return { instanceId, generation: input.generation, expiresAt };
+      });
+    }
     const receipt = this.recordMutation(input, input.idempotencyKey, 'runtime_instance_heartbeat', () => {
       const binding = this.rows('SELECT instance_id FROM runtime_instance_bindings WHERE runtime_id=?', [input.runtimeId])[0];
       if (!binding) throw new Error('runtime_instance_missing');
@@ -16437,7 +16465,7 @@ export class UnifiedDataStore {
       return result;
     });
     if(selected.replay)return selected;
-    return {...selected,body:prepareContentPublication({bytes,mimeType:'application/octet-stream',encoding:'binary'}),
+    return {...selected,body:prepareContentPublication({bytes,mimeType:'application/octet-stream',encoding:'binary'}, true),
       descriptor:prepareContentPublication({bytes:canonical({stream:input.stream,sequence:input.sequence,offset:input.offset,byteLength:bytes.length,sha256:hash}),mimeType:'application/json',encoding:'utf8'})};
   }
   public appendRunLog(projectId: string, input: RunLogInput): Promise<RunLogResult> {
@@ -21449,14 +21477,45 @@ export class UnifiedDataStore {
         batch.prune = obsolete.slice(0, limit - batch.targets.length);
         batch.complete = old.length <= limit && obsolete.length === batch.prune.length;
       } else batch.complete = false;
+      // Adjacent historical leaves need no edge writes. Keep large values, queued
+      // updates and records with old edges on the normal resumable path.
+      if (!job && batch.scanCursor && batch.complete && !batch.total && !batch.prune.length && limit > 1) {
+        const leaves: NonNullable<StorageReferenceBatch['verifiedLeaves']> = [];
+        for (const leaf of this.referenceLeafCandidates(sourceId, String(state.upper_id), Math.min(32, limit) - 1)) {
+          if (leaf.blocked || Number(leaf.byte_length) > 4096) break;
+          const id = String(leaf.id);
+          try {
+            const bytes = this.content(id);
+            let value: unknown;
+            try { value = JSON.parse(bytes.toString('utf8')); }
+            catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+            if (value !== undefined && portableContentReferences(value).length) break;
+          } catch (error) {
+            if (error instanceof Error && ['content_integrity_error', 'content_unfinished'].includes(error.message)) break;
+            throw error;
+          }
+          leaves.push({ id, sha256: String(leaf.sha256) });
+        }
+        if (leaves.length) batch.verifiedLeaves = leaves;
+      }
       return batch;
     });
+  }
+  private referenceLeafCandidates(after: string, upper: string, limit: number) {
+    return this.rows(`SELECT c.id,c.sha256,c.byte_length,
+      (EXISTS(SELECT 1 FROM content_lifecycle_reference_pending WHERE content_id=c.id)
+       OR EXISTS(SELECT 1 FROM content_lifecycle_edges WHERE source_id=c.id)
+       OR EXISTS(SELECT 1 FROM content_lifecycle_reference_preparations WHERE content_id=c.id)
+       OR EXISTS(SELECT 1 FROM content_lifecycle_reference_faults WHERE source_id=c.id)
+       OR EXISTS(SELECT 1 FROM content_lifecycle_reference_unpublished WHERE content_id=c.id)
+       OR EXISTS(SELECT 1 FROM content_lifecycle_gc_members WHERE content_id=c.id)) AS blocked
+      FROM contents c WHERE c.id>? AND c.id<=? ORDER BY c.id LIMIT ?`, [after, upper, limit]);
   }
   public commitStorageReferenceBatch(batch: StorageReferenceBatch): { applied: boolean; indexedEdges: number } {
     if (!batch.sourceId) return { applied: false, indexedEdges: 0 };
     if (batch.targets.length + batch.prune.length > 128) throw new Error('database_maintenance_limit_invalid');
     return this.transaction(() => {
-      const state = this.rows('SELECT revision FROM content_lifecycle_reference_progress WHERE id=1')[0];
+      const state = this.rows('SELECT revision,upper_id FROM content_lifecycle_reference_progress WHERE id=1')[0];
       const row = this.rows('SELECT sha256 FROM contents WHERE id=?', [batch.sourceId!])[0];
       const queuedSource = this.rows('SELECT version,ready FROM content_lifecycle_reference_pending WHERE content_id=?', [batch.sourceId!])[0];
       const sequence = String(queuedSource?.version || '');
@@ -21471,7 +21530,16 @@ export class UnifiedDataStore {
         if (!batch.error) this.db.run('DELETE FROM content_lifecycle_reference_unpublished WHERE content_id=?', [batch.sourceId!]);
         this.db.run('DELETE FROM content_lifecycle_reference_jobs WHERE source_id=?', [batch.sourceId!]);
         this.db.run('DELETE FROM content_lifecycle_reference_pending WHERE content_id=? AND version=?', [batch.sourceId!, sequence]);
-        this.db.run('UPDATE content_lifecycle_reference_progress SET revision=revision+1,cursor=MAX(cursor,COALESCE(?,cursor)),prefer_pending=1-prefer_pending WHERE id=1', [batch.scanCursor]);
+        let cursor = batch.scanCursor;
+        if (cursor && batch.verifiedLeaves?.length) {
+          const current = this.referenceLeafCandidates(cursor, String(state.upper_id), Math.min(31, batch.verifiedLeaves.length));
+          for (const [index, leaf] of current.entries()) {
+            const verified = batch.verifiedLeaves[index];
+            if (leaf.blocked || leaf.id !== verified.id || leaf.sha256 !== verified.sha256) break;
+            cursor = verified.id;
+          }
+        }
+        this.db.run('UPDATE content_lifecycle_reference_progress SET revision=revision+1,cursor=MAX(cursor,COALESCE(?,cursor)),prefer_pending=1-prefer_pending WHERE id=1', [cursor]);
       } else {
         this.db.run(`INSERT INTO content_lifecycle_reference_jobs VALUES(?,?,?,?,?,?,?)
           ON CONFLICT(source_id) DO UPDATE SET sha256=excluded.sha256,queue_version=excluded.queue_version,generation=excluded.generation,edge_offset=excluded.edge_offset,total_edges=excluded.total_edges,scan_cursor=excluded.scan_cursor`,
@@ -21510,13 +21578,30 @@ export class UnifiedDataStore {
         FROM content_lifecycle_cold_pending pending
         CROSS JOIN contents INDEXED BY sqlite_autoindex_contents_1 ON contents.id=pending.content_id
         WHERE NOT EXISTS(SELECT 1 FROM content_lifecycle_prepare_pins WHERE content_id=pending.content_id) LIMIT ?`, [limit]);
+      // Older stores may already have passed the entire contents table. Walk the
+      // log index independently so upgrades also reach retained terminal output.
+      const slots = limit - historical.length - dirty.length;
+      if (slots > 0) {
+        const cursor = Number(this.rows("SELECT value FROM database_meta WHERE key='storage_log_cursor'")[0]?.value || 0);
+        const logs = this.rows(`SELECT l.rowid AS log_cursor,c.rowid AS cursor,c.id,c.sha256,c.mime_type,c.encoding,c.byte_length,c.stored_byte_length,
+          EXISTS(SELECT 1 FROM content_lifecycle_prepare_pins WHERE content_id=c.id) AS pinned
+          FROM log_chunks l CROSS JOIN contents c ON c.id=l.content_id WHERE l.rowid>? ORDER BY l.rowid LIMIT ?`, [cursor, slots]);
+        const known = new Set([...historical, ...dirty].map(row => row.id));
+        for (const log of logs) {
+          batch.logCursor = Number(log.log_cursor);
+          if (!known.has(log.id) && log.encoding === 'binary') { dirty.push(log); known.add(log.id); }
+        }
+      }
       const historicalIds = new Set(historical.map(row => String(row.id)));
       for (const row of [...historical, ...dirty.filter(row => !historicalIds.has(String(row.id))).slice(0, limit - historical.length)]) {
         if (readBytes >= 4 * 1024 * 1024) break;
         if (historicalIds.has(String(row.id))) batch.nextContentCursor = Number(row.cursor);
         if (dirty.some(item => item.id === row.id)) batch.dirty.push({ id: String(row.id), sha256: String(row.sha256) });
         if (this.isContentRetired(String(row.id))) continue;
-        if (row.mime_type !== 'application/json' || /^(?:gzip|chunked):/.test(String(row.encoding)) || contentEncodingBase(String(row.encoding)) !== 'utf8' || Number(row.byte_length) < 256 || Number(row.byte_length) > 65536) continue;
+        const smallLog = row.mime_type === 'application/octet-stream' && row.encoding === 'binary'
+          && Number(row.byte_length) >= 512 && Number(row.byte_length) < 16384
+          && this.rows('SELECT 1 FROM log_chunks WHERE content_id=? LIMIT 1', [row.id]).length > 0;
+        if (!smallLog && (row.mime_type !== 'application/json' || /^(?:gzip|chunked):/.test(String(row.encoding)) || contentEncodingBase(String(row.encoding)) !== 'utf8' || Number(row.byte_length) < 256 || Number(row.byte_length) > 65536)) continue;
         if (row.pinned) {
           batch.deferred.push({ id: String(row.id), sha256: String(row.sha256) });
           continue;
@@ -21553,15 +21638,39 @@ export class UnifiedDataStore {
         if (Buffer.byteLength(inline) > 512) continue;
         batch.receipts.push({ id: String(row.id), inputHash: String(row.input_hash), contentId: String(row.result_content_id), contentHash: String(metadata.sha256), sequence: Number(row.sequence), descriptorId: String(row.descriptor_id), inline });
       }
-      batch.pending = batch.nextContentCursor !== batch.contentCursor || batch.nextReceiptCursor !== batch.receiptCursor || batch.dirty.length > 0 || batch.dirtyReceipts.length > 0;
+      // Imports can arrive out of time order. Advance past recent or undated
+      // rows without a full-table scan or a durable write on an idle database.
+      for (const kind of ['operation', 'error'] as const) {
+        const page = this.rows(`SELECT sequence,occurred_at FROM diagnostic_events INDEXED BY diagnostic_events_recent
+          WHERE kind=? AND sequence>? ORDER BY sequence LIMIT 32`, [kind, this.diagnosticScan[kind]]);
+        const expired = page.find(row => this.diagnosticExpired(kind, String(row.occurred_at)));
+        if (!expired) this.diagnosticScan[kind] = page.length === 32 ? Number(page.at(-1)!.sequence) : 0;
+        if (expired) {
+          batch.expiredDiagnostic = { sequence: Number(expired.sequence), kind, occurredAt: String(expired.occurred_at) };
+          break;
+        }
+      }
+      batch.pending = Boolean(batch.expiredDiagnostic || batch.logCursor) || batch.nextContentCursor !== batch.contentCursor || batch.nextReceiptCursor !== batch.receiptCursor || batch.dirty.length > 0 || batch.dirtyReceipts.length > 0;
       return batch;
     });
+  }
+  private diagnosticExpired(kind: string, occurredAt: string): boolean {
+    const time = Date.parse(occurredAt);
+    return Number.isFinite(time) && new Date(time).toISOString() === occurredAt
+      && time < Date.now() - (kind === 'operation' ? 7 : 30) * 86_400_000;
   }
   public commitStorageColdBatch(batch: StorageColdBatch): { applied: boolean; compressedContents: number; compressedBytes: number; inlinedReceipts: number } {
     if (!batch.pending) return { applied: false, compressedContents: 0, compressedBytes: 0, inlinedReceipts: 0 };
     return this.transaction(() => {
       const state = this.rows('SELECT revision,content_cursor,receipt_cursor FROM content_lifecycle_progress WHERE id=1')[0];
       if (Number(state.revision) !== batch.revision || Number(state.content_cursor) !== batch.contentCursor || Number(state.receipt_cursor) !== batch.receiptCursor) return { applied: false, compressedContents: 0, compressedBytes: 0, inlinedReceipts: 0 };
+      if (batch.logCursor) this.db.run(`INSERT INTO database_meta(key,value) VALUES('storage_log_cursor',?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value`, [String(batch.logCursor)]);
+      const expired = batch.expiredDiagnostic;
+      if (expired && this.diagnosticExpired(expired.kind, expired.occurredAt)) {
+        this.db.run('DELETE FROM diagnostic_events WHERE sequence=? AND kind=? AND occurred_at=?',
+          [expired.sequence, expired.kind, expired.occurredAt]);
+      }
       const staleFaults = new Set<string>();
       for (const item of batch.faults) {
         if (this.isContentRetired(item.id)) continue;

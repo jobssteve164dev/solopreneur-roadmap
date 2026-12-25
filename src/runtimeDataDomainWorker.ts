@@ -295,66 +295,87 @@ async function executeDatabaseGeneration(request: RuntimeDataRequest, releaseAdm
         return committed;
       }
     }
-    await segment(false, () => store.assertDatabaseGenerationCapacity(compact));
-    snapshotWorker = await DatabaseSnapshotWorkerClient.start({ root: configuration.root, databaseId: configuration.databaseId,
-      writerIncarnation: store.databaseWriterIncarnation, candidateDir, generationDevice: String(generationIdentity.dev), generationInode: String(generationIdentity.ino), baselineName: compact ? 'baseline.db' : 'solomap.db' });
-    generationSnapshotWorkers.add(snapshotWorker);
-    let binding;
-    while (!captureActive) {
-      binding = await segment(true, async () => {
-        const fence = store.readDatabaseSnapshotFence();
-        const snapshot = await snapshotWorker!.pin(fence.token);
-        captureActive = store.beginPinnedDatabaseGenerationCapture(snapshot, fence, snapshotWorker!);
-        if (captureActive) capturedSchemaCookie = snapshot.schemaCookie;
-        return snapshot;
+    const offline = compact && request.input.offline === true && request.input.automatic !== true;
+    await segment(false, () => store.assertDatabaseGenerationCapacity(compact, offline));
+    const fenceWriter = async () => {
+      if (closing || generationStopping) throw new Error('database_generation_interrupted');
+      writerGenerationFenced = true;
+      ownsFinalFence = true;
+      while (activeWriterOperations > 1) await new Promise<void>(resolve => setImmediate(resolve));
+      await operations.quiesceForDatabaseGeneration();
+      if (projectionWorker) { const worker = projectionWorker; projectionWorker = undefined; await worker.terminate(); }
+    };
+    let beforeBytes: number, built: Record<string, any>;
+    if (offline) {
+      await fenceWriter();
+      const fence = store.readDatabaseSnapshotFence();
+      built = await store.runAtomicCommand(async () => {
+        store.assertDatabaseGenerationCapacity(true, true);
+        return generationWorker!.request<Record<string, any>>('build_compact_database_generation', { candidateDir,
+          value: { device: String(generationIdentity.dev), inode: String(generationIdentity.ino), offline: true } });
       });
-      if (!captureActive) await new Promise<void>(resolve => setImmediate(resolve));
-    }
-    timer = setInterval(() => {
-      if (captureFlight || !captureActive) return;
-      const flight = captureQuantum();
-      captureFlight = flight;
-      void flight.then(() => { if (captureFlight === flight) captureFlight = undefined; }, error => {
-        failCapture(error);
-        if (captureFlight === flight) captureFlight = undefined;
-      });
-    }, 50);
-    timer.unref();
-    const baseline = await snapshotWorker.copy(binding!);
-    let appliedLiveSequence = Number(baseline.committedSequence);
-    assertCaptureHealthy();
-    buildFlight = generationWorker.request<Record<string, any>>(compact ? 'build_compact_database_generation' : 'build_project_import_generation', { candidateDir, source, targetRoot, idempotencyKey,
-      value: { device: String(generationIdentity.dev), inode: String(generationIdentity.ino) } });
-    const built = await buildFlight;
-    assertCaptureHealthy();
-    clearInterval(timer);
-    await captureFlight;
-    assertCaptureHealthy();
-    await captureQuantum();
-    for (let catchupRound = 0; catchupRound < 4; catchupRound++) {
+      const current = store.readDatabaseSnapshotFence();
+      if (current.totalChanges !== fence.totalChanges || current.dataVersion !== fence.dataVersion || current.schemaCookie !== fence.schemaCookie)
+        throw new Error('database_generation_candidate_changed');
+      beforeBytes = Number(built.beforeBytes);
+    } else {
+      snapshotWorker = await DatabaseSnapshotWorkerClient.start({ root: configuration.root, databaseId: configuration.databaseId,
+        writerIncarnation: store.databaseWriterIncarnation, candidateDir, generationDevice: String(generationIdentity.dev), generationInode: String(generationIdentity.ino), baselineName: compact ? 'baseline.db' : 'solomap.db' });
+      generationSnapshotWorkers.add(snapshotWorker);
+      let binding;
+      while (!captureActive) {
+        binding = await segment(true, async () => {
+          const fence = store.readDatabaseSnapshotFence();
+          const snapshot = await snapshotWorker!.pin(fence.token);
+          captureActive = store.beginPinnedDatabaseGenerationCapture(snapshot, fence, snapshotWorker!);
+          if (captureActive) capturedSchemaCookie = snapshot.schemaCookie;
+          return snapshot;
+        });
+        if (!captureActive) await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      timer = setInterval(() => {
+        if (captureFlight || !captureActive) return;
+        const flight = captureQuantum();
+        captureFlight = flight;
+        void flight.then(() => { if (captureFlight === flight) captureFlight = undefined; }, error => {
+          failCapture(error);
+          if (captureFlight === flight) captureFlight = undefined;
+        });
+      }, 50);
+      timer.unref();
+      const baseline = await snapshotWorker.copy(binding!);
+      let appliedLiveSequence = Number(baseline.committedSequence);
+      assertCaptureHealthy();
+      buildFlight = generationWorker.request<Record<string, any>>(compact ? 'build_compact_database_generation' : 'build_project_import_generation', { candidateDir, source, targetRoot, idempotencyKey,
+        value: { device: String(generationIdentity.dev), inode: String(generationIdentity.ino) } });
+      built = await buildFlight;
+      assertCaptureHealthy();
+      clearInterval(timer);
+      await captureFlight;
+      assertCaptureHealthy();
+      await captureQuantum();
+      for (let catchupRound = 0; catchupRound < 4; catchupRound++) {
+        while (pending.length) {
+          const item = pending.shift()!;
+          const currentLiveSequence = Math.max(appliedLiveSequence, item.liveSequence);
+          await generationWorker.request('apply_project_import_generation_changeset', { candidateDir, changesetFile: item.file, searchObjectIds: item.searchObjectIds, previousLiveSequence: appliedLiveSequence, currentLiveSequence });
+          appliedLiveSequence = currentLiveSequence;
+        }
+        if (catchupRound === 3 || !await captureQuantum()) break;
+      }
+      await fenceWriter();
+      await captureQuantum(true);
       while (pending.length) {
         const item = pending.shift()!;
         const currentLiveSequence = Math.max(appliedLiveSequence, item.liveSequence);
         await generationWorker.request('apply_project_import_generation_changeset', { candidateDir, changesetFile: item.file, searchObjectIds: item.searchObjectIds, previousLiveSequence: appliedLiveSequence, currentLiveSequence });
         appliedLiveSequence = currentLiveSequence;
       }
-      if (catchupRound === 3 || !await captureQuantum()) break;
+      beforeBytes = baseline.bytes;
     }
     if (closing || generationStopping) throw new Error('database_generation_interrupted');
-    writerGenerationFenced = true;
-    ownsFinalFence = true;
-    while (activeWriterOperations > 1) await new Promise<void>(resolve => setImmediate(resolve));
-    await operations.quiesceForDatabaseGeneration();
-    if (projectionWorker) { const worker = projectionWorker; projectionWorker = undefined; await worker.terminate(); }
-    await captureQuantum(true);
-    while (pending.length) {
-      const item = pending.shift()!;
-      const currentLiveSequence = Math.max(appliedLiveSequence, item.liveSequence);
-      await generationWorker.request('apply_project_import_generation_changeset', { candidateDir, changesetFile: item.file, searchObjectIds: item.searchObjectIds, previousLiveSequence: appliedLiveSequence, currentLiveSequence });
-      appliedLiveSequence = currentLiveSequence;
-    }
     const compactResult = compact ? await generationWorker.request<import('./databaseGeneration.js').DatabaseCompactionResult>('finalize_compact_database_generation', { candidateDir,
-      value: { idempotencyKey, beforeBytes: baseline.bytes, startedAt, device: String(generationIdentity.dev), inode: String(generationIdentity.ino) } }) : undefined;
+      value: { idempotencyKey, beforeBytes, startedAt, device: String(generationIdentity.dev), inode: String(generationIdentity.ino) } }) : undefined;
     if (!compact) {
       const orderHeads = await segment(false,()=>store.readGlobalRecordOrderHeads());
       await generationWorker.request('verify_project_import_generation', { candidateDir,value:orderHeads });
@@ -371,7 +392,7 @@ async function executeDatabaseGeneration(request: RuntimeDataRequest, releaseAdm
     persistDatabaseGenerationCutover(configuration.root, compact ? { ...cutover, purpose: 'compact', result: compactResult! } : { ...cutover,
       result: { projectId: String(built.projectId), locationId: String(built.locationId), identityPath: String(built.identityPath), roadmapPath: String(built.roadmapPath) },
       hiddenIdentityPath: String(built.hiddenIdentityPath), hiddenRoadmapPath: String(built.hiddenRoadmapPath) });
-    await snapshotWorker.close();
+    await snapshotWorker?.close();
     await generationWorker.close();
     setTimeout(() => process.exit(75), 25).unref();
     throw new Error('database_generation_cutover');

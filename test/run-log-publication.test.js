@@ -124,3 +124,15 @@ test('log replay retains the actual Native integrity error when its needed recei
   try{await assert.rejects(f.store.appendRunLog(f.run.projectId,f.input),/content_integrity_error/);}finally{f.store.stageAgentDependencies=stage;f.store.setRunLogCompute(prepare);}
   assert.equal(preparations,1);assert.deepEqual(wal(f.store),afterDamage.wal);assert.deepEqual(counts(f.store),afterDamage.counts);assert.equal(f.store.rows('SELECT COUNT(*) AS n FROM content_lifecycle_prepare_owners')[0].n,0);assert.equal(f.store.rows('SELECT COUNT(*) AS n FROM content_lifecycle_prepare_pins')[0].n,0);
 });
+
+test('small repetitive terminal frames take less space and replay byte for byte', async t => {
+  const f = await fixture(t), bytes = Buffer.from('终端状态 运行中 🌿\n'.repeat(120));
+  const input = {...f.input, bytes:bytes.toString('base64')};
+  const append = () => f.operations({operation:'append_run_log',input});
+  const result = await append();
+  const row = f.store.rows("SELECT c.* FROM contents c JOIN log_chunks l ON l.content_id=c.id WHERE l.stream='stdout' AND l.run_id=?",[f.run.runId])[0];
+  assert.ok(row.stored_byte_length < bytes.length / 2);
+  assert.deepEqual(f.store.content(row.id),bytes);
+  assert.deepEqual(await append(),result);
+  assert.equal(result.totalBytes,bytes.length);
+});

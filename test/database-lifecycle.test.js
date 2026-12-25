@@ -399,3 +399,46 @@ test('a late fault observation cannot quarantine a body repaired before its comm
   assert.deepEqual(f.store.content(id), original);
   assert.equal(f.store.rows('SELECT encoding FROM contents WHERE id=?', [id])[0].encoding, 'gzip:utf8');
 });
+
+test('cold maintenance compresses retained small terminal logs without changing reconnect offsets', async t => {
+  const f=await fixture(t), bytes=Buffer.from('消息 abcdefg\n'.repeat(220));
+  const input={...f.input,bytes:bytes.toString('base64')};
+  const result=await f.store.appendRunLog(f.run.projectId,input);
+  const id=f.store.rows("SELECT content_id FROM log_chunks WHERE run_id=? AND stream='stdout'",[f.run.runId])[0].content_id;
+  f.store.db.run("UPDATE contents SET encoding='binary',data=?,stored_byte_length=? WHERE id=?",[bytes,bytes.length,id]);
+  f.store.db.run('UPDATE content_lifecycle_progress SET content_cursor=(SELECT MAX(rowid) FROM contents)');
+  for(let i=0;i<100;i++){
+    const batch=f.store.prepareStorageColdBatch(32);
+    if(!batch.pending) break;
+    f.store.commitStorageColdBatch(batch);
+  }
+  assert.ok(f.store.rows('SELECT stored_byte_length FROM contents WHERE id=?',[id])[0].stored_byte_length < bytes.length/2);
+  await f.reopen();
+  assert.deepEqual(await f.store.appendRunLog(f.run.projectId,input),result);
+  const tail=f.store.readRunLog(f.run.projectId,{executionLogId:1,stream:'output',offset:37});
+  assert.deepEqual(Buffer.from(tail.bytes,'base64'),bytes.subarray(37));
+});
+
+test('cold maintenance expires only dated diagnostics outside each retention window', async t => {
+  const {store}=await fixture(t);
+  const day=86400000;
+  for(const [scope,kind,age] of [['recent','operation',2],['expired','operation',8],['investigate','error',20],['old','error',31],['unknown','operation',null]]) {
+    store.appendDiagnosticEvent({kind,scope,occurredAt:age===null?'unknown':new Date(Date.now()-age*day).toISOString(),payload:{},idempotencyKey:scope});
+  }
+  for(let i=0;i<100;i++){
+    const batch=store.prepareStorageColdBatch(32);
+    if(!batch.pending) break;
+    store.commitStorageColdBatch(batch);
+  }
+  assert.deepEqual(store.readDiagnosticEvents().items.map(item=>item.scope).sort(),['investigate','recent','unknown']);
+});
+
+test('a window of recent diagnostics cannot strand an older late import', async t => {
+  const {store}=await fixture(t);
+  const now = new Date().toISOString();
+  for(let i=0;i<40;i++) store.appendDiagnosticEvent({kind:'operation',occurredAt:now,scope:'live',payload:{i},idempotencyKey:'live-'+i});
+  store.appendDiagnosticEvent({kind:'operation',occurredAt:'2020-01-01T00:00:00.000Z',scope:'imported',payload:{},idempotencyKey:'late-import'});
+  for(let i=0;i<5;i++) store.commitStorageColdBatch(store.prepareStorageColdBatch());
+  assert.equal(store.readDiagnosticEvents().items.length,40);
+  assert.ok(store.readDiagnosticEvents().items.every(item=>item.scope==='live'));
+});

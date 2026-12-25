@@ -42,6 +42,7 @@
     "onCommand:solopreneur.showRoadmap",
     "onCommand:solopreneur.showStrategyPyramid",
     "onCommand:solopreneur.refreshProjectGrowthData",
+    "onCommand:solopreneur.compactDatabase",
     "onCommand:solopreneur.backupDatabase",
     "onCommand:solopreneur.restoreDatabaseBackup",
     "onCommand:solopreneur.exportProjectArchive",
@@ -89,6 +90,11 @@
       {
         "command": "solopreneur.disconnectExternalMemory",
         "title": "SoloMap: Disconnect CloudMCP Memory",
+        "category": "SoloMap"
+      },
+      {
+        "command": "solopreneur.compactDatabase",
+        "title": "压缩数据库",
         "category": "SoloMap"
       },
       {

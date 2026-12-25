@@ -225,7 +225,7 @@ function extensionHost(t, f, options = {}) {
     if (scope.runtimeHealthHandler) return scope.runtimeHealthHandler(input);
     return {};
   } } : localRequire(id);
-  const vscode = { ConfigurationTarget: { Global: 1 }, TerminalExitReason: { Shutdown: 4 }, ThemeIcon: class {}, ThemeColor: class {}, Uri: { joinPath: (uri, ...parts) => ({ fsPath: path.join(uri.fsPath, ...parts) }) }, workspace: { workspaceFolders: [{ uri: { fsPath: f.project } }],
+  const vscode = { ProgressLocation: { Notification: 15 }, ConfigurationTarget: { Global: 1 }, TerminalExitReason: { Shutdown: 4 }, ThemeIcon: class {}, ThemeColor: class {}, Uri: { joinPath: (uri, ...parts) => ({ fsPath: path.join(uri.fsPath, ...parts) }) }, workspace: { workspaceFolders: [{ uri: { fsPath: f.project } }],
       getConfiguration: () => ({ get: key => scope.settings[key], update: async () => {} }) },
     window: { terminals: [], showErrorMessage: message => failures.push(message), showWarningMessage: message => failures.push(message), showInformationMessage() {}, showInputBox: async () => '继续原任务' }
   };
@@ -1285,4 +1285,27 @@ test('the compiled report Continue action resumes a migrated historical task aft
   assert.match(next.prompt, /历史来源完整报告/); assert.ok(next.prompt.includes(`SoloMap-Task: ${taskId}`));
   assert.deepEqual(f.ownerB.store.readRunState(decoy.projectId, 71), beforeB); assert.deepEqual(fs.readFileSync(path.join(f.project, '.solopreneur', 'roadmap.csv')), csv);
   assert.equal(fs.existsSync(path.join(f.project, '.solopreneur', 'agent-runs')), false); assert.equal(fs.existsSync(statuses), false);
+});
+
+test('manual database compaction only stops writes on confirmation and never queues a startup compaction',async t=>{
+  const f=await roots(t), {scope,vscode}=extensionHost(t,f,{stubRuntimeHealth:true});
+  const calls=[];
+  scope.requestHandler=async(root,request)=>{
+    calls.push({root,request});
+    return {compacted:true,integrity:'ok',beforeBytes:4096*2048,afterBytes:4096*1024};
+  };
+  vscode.window.withProgress=async(_options,run)=>run();
+  vscode.window.showWarningMessage=async()=>undefined;
+  assert.equal(typeof scope.compactDatabase,'function');
+  await scope.compactDatabase(scope.context,f.a,()=>{});
+  assert.equal(calls.length,0);
+  vscode.window.showWarningMessage=async(_prompt,_options,accept)=>accept;
+  await scope.compactDatabase(scope.context,f.a,()=>{});
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].root,f.a);
+  assert.equal(calls[0].request.operation,'maintain_database_storage');
+  assert.equal(calls[0].request.input.compact,true);
+  assert.equal(calls[0].request.input.offline,true);
+  assert.ok(calls[0].request.input.idempotencyKey);
+  assert.equal((await databasePortableOperations(f)).filter(item=>item.status==='pending').length,0);
 });

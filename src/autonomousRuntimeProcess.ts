@@ -236,9 +236,9 @@ async function main(): Promise<void> {
   }, databaseRoot);
   await dataExecutionDomains.control('import_legacy_diagnostics');
   const registeredRuntime = await dataOperations({ operation: 'register_runtime_instance', input: { runtimeId, pid: process.pid, processStartedAt: Date.parse(lease.owner.startedAt), processBirth: lease.owner.processBirth || '', status: 'running', buildId: runtimeBuild, idempotencyKey: `runtime-register:${runtimeId}` } }) as { generation: number };
-  const heartbeatRuntime = (status: 'running' | 'paused' | 'stopped' | 'failed') => {
+  const heartbeatRuntime = (status: 'running' | 'paused' | 'stopped' | 'failed', renewLease = false) => {
     const heartbeatAt = Date.now();
-    return scheduledOperations({ operation: 'heartbeat_runtime_instance', input: { runtimeId, generation: registeredRuntime.generation, status, heartbeatAt, idempotencyKey: `runtime-heartbeat:${runtimeId}:${status}:${heartbeatAt}` } });
+    return scheduledOperations({ operation: 'heartbeat_runtime_instance', input: { runtimeId, generation: registeredRuntime.generation, status, heartbeatAt, ...(renewLease ? { renewLease } : {}), idempotencyKey: `runtime-heartbeat:${runtimeId}:${status}:${heartbeatAt}` } });
   };
   heartbeatStopped = () => heartbeatRuntime('stopped');
   intelligenceExecutionMode = await dataExecutionDomains.control('initialize_intelligence') as { mode: 'legacy' | 'harness' };
@@ -681,7 +681,7 @@ async function main(): Promise<void> {
         }
       }
       updateRuntimeState(globalDataPath, runtimeId, { status: paused ? 'paused' : 'running' });
-      await heartbeatRuntime(paused ? 'paused' : 'running');
+      await heartbeatRuntime(paused ? 'paused' : 'running', true);
     } catch (error) {
       if (!stopping) {
         recordLocalDiagnosticError(globalDataPath, 'autonomous-runtime.cycle.fatal', classifyDiagnosticFailure(error));

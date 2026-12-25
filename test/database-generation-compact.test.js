@@ -106,3 +106,18 @@ test('native VACUUM INTO preserves indexed business rowids and contentless searc
     assert.ok(fs.statSync(candidate.filePath).size < fs.statSync(source.filePath).size / 10);
   } finally { candidate?.close(); source.close(); }
 });
+
+test('offline capacity needs only a compact candidate and working reserve',t=>{
+  const {UnifiedDataStore}=require('../out/db/unifiedDataStore.js');
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'solomap-offline-space-'));t.after(()=>cleanupOwn(root));
+  const store=new UnifiedDataStore(root), statfs=fs.statfsSync;
+  try {
+    const allocated=store.rows('PRAGMA page_count')[0].page_count*store.rows('PRAGMA page_size')[0].page_size;
+    fs.statfsSync=()=>({bavail:allocated+512*1024*1024,bsize:1});
+    assert.throws(()=>store.assertDatabaseGenerationCapacity(true),/insufficient_space/);
+    const offline=store.assertDatabaseGenerationCapacity(true,true);
+    assert.ok(offline.requiredBytes<=allocated+512*1024*1024);
+    fs.statfsSync=()=>({bavail:0,bsize:1});
+    assert.throws(()=>store.assertDatabaseGenerationCapacity(true,true),/insufficient_space/);
+  }finally{fs.statfsSync=statfs;store.close();}
+});
