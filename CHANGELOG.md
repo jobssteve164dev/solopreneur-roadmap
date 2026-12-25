@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.662 - 2026-12-25
+
+### Changed
+- Reduce routine lease and log storage, advance historical verification and compact SoloMap offline with one candidate (6aace3e)
+
+### Release Checks
+- Built from repository commits and packaged by the release workflow.
+- Marketplace and Open VSX publishing are handled by CI; Open VSX visibility may lag after publish succeeds.
+
 ## 0.0.661 - 2026-12-20
 
 ### Changed
