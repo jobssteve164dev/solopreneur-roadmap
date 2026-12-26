@@ -192,7 +192,15 @@ function claimReviewLease(globalRoot, runId) {
                 if (current !== raw)
                     continue;
                 fs.unlinkSync(file);
-                return createLease();
+                // A first-time claimant can win the exclusive open during recovery.
+                try {
+                    return createLease();
+                }
+                catch (claimError) {
+                    if (claimError.code !== 'EEXIST' || claimError.syscall !== 'open' || claimError.path !== file)
+                        throw claimError;
+                    throw new Error('另一窗口正在执行经验复盘；本次没有启动新的 Agent。');
+                }
             }
             finally {
                 if (recoveryOwned)

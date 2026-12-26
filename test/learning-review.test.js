@@ -1386,6 +1386,32 @@ test('manual review expires an old-format lease even when its PID has been reuse
   assert.equal(fs.existsSync(lockFile), false);
 });
 
+test('stale-lease recovery preserves a competing claim made between unlink and exclusive open', async t => {
+  const { runManualLearningReview } = require('./fixtures/legacy-learning-review-runner.cjs');
+  const globalRoot = root(), runDir = path.join(globalRoot, 'maintenance/runs/loser');
+  const file = path.join(globalRoot, 'maintenance/review.lock');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ pid: 2147483647, runId: 'crashed' }));
+  const winner = JSON.stringify({ pid: process.pid, runId: 'winner', token: 'other-window' });
+  const unlink = fs.unlinkSync;
+  let claimed = false, launched = false;
+  t.mock.method(fs, 'unlinkSync', target => {
+    unlink(target);
+    if (target === file && !claimed) {
+      claimed = true;
+      fs.writeFileSync(file, winner, { flag: 'wx' });
+    }
+  });
+  await assert.rejects(runManualLearningReview({
+    globalRoot, runDir, projects: [], globalPrompt: '', getProjects: () => [],
+    getGlobalPrompt: () => '', setGlobalPrompt: async () => {},
+    launch: async () => { launched = true; }
+  }), /另一窗口/);
+  assert.equal(launched, false);
+  assert.equal(fs.readFileSync(file, 'utf8'), winner);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['review.lock']);
+});
+
 test('concurrent stale-lease takeover starts exactly one Agent process', async () => {
   const cp = require('node:child_process'); const globalRoot = root();
   const lockFile = path.join(globalRoot, 'maintenance/review.lock'); fs.mkdirSync(path.dirname(lockFile), { recursive: true });
