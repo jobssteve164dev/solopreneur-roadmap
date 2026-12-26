@@ -80,8 +80,10 @@ export class ContentLifecycleGc {
     return Boolean(this.store.rows("SELECT 1 FROM content_lifecycle_private_staging p JOIN contents c ON c.id=p.content_id WHERE p.content_id=? AND c.encoding LIKE 'staging:%'", [id])[0]);
   }
   private privateCandidate(limit: number): Candidate | undefined {
-    const candidates = this.store.rows(`SELECT p.content_id,q.token FROM content_lifecycle_private_staging p JOIN contents c ON c.id=p.content_id
-      JOIN content_lifecycle_gc_pending q ON q.content_id=p.content_id WHERE c.encoding LIKE 'staging:%'
+    // Start from the sparse staging set even if the store has no planner statistics.
+    const candidates = this.store.rows(`SELECT p.content_id,q.token FROM content_lifecycle_private_staging p
+      CROSS JOIN content_lifecycle_gc_pending q ON q.content_id=p.content_id
+      CROSS JOIN contents c INDEXED BY sqlite_autoindex_contents_1 ON c.id=p.content_id WHERE c.encoding LIKE 'staging:%'
       AND NOT EXISTS(SELECT 1 FROM content_lifecycle_prepare_pins WHERE content_id=p.content_id)
       AND NOT EXISTS(SELECT 1 FROM content_lifecycle_gc_members m JOIN content_lifecycle_gc_groups g ON g.id=m.group_id WHERE m.content_id=p.content_id AND g.state='sealed')
       ORDER BY p.content_id LIMIT ?`, [limit]);

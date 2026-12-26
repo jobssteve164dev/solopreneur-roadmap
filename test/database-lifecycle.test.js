@@ -442,3 +442,92 @@ test('a window of recent diagnostics cannot strand an older late import', async 
   assert.equal(store.readDiagnosticEvents().items.length,40);
   assert.ok(store.readDiagnosticEvents().items.every(item=>item.scope==='live'));
 });
+
+test('repeated log references do not multiply cold scan work across restarts',async t=>{
+  const f=await fixture(t);
+  const bytes=Buffer.from('repeatable terminal output\n'.repeat(70));
+  await f.store.appendRunLog(f.run.projectId,{...f.input,bytes:bytes.toString('base64')});
+  const id=f.store.rows("SELECT content_id FROM log_chunks WHERE run_id=? AND stream='stdout'",[f.run.runId])[0].content_id;
+  f.store.db.run("UPDATE contents SET encoding='binary',data=?,stored_byte_length=? WHERE id=?",[bytes,bytes.length,id]);
+  f.store.db.run(`WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<20000)
+    INSERT INTO log_chunks SELECT ?, 'repeated', x, ?, 1, (x-1)*? FROM n`,[f.run.runId,id,bytes.length]);
+  f.store.db.run('UPDATE content_lifecycle_progress SET content_cursor=(SELECT MAX(rowid) FROM contents),receipt_cursor=(SELECT MAX(sequence) FROM events)');
+  for(let n=0;n<6;n++){
+    const plan=f.store.prepareStorageColdBatch(64);
+    if(!plan.pending)break;
+    f.store.commitStorageColdBatch(plan);
+    if(!n)await f.reopen();
+  }
+  assert.equal(f.store.prepareStorageColdBatch(64).pending,false);
+  assert.deepEqual(f.store.content(id),bytes);
+  assert.equal(f.store.rows('SELECT encoding FROM contents WHERE id=?',[id])[0].encoding,'gzip:binary');
+});
+
+test('upgrade scan crosses empty physical windows once and leaves new logs on the normal path',async t=>{
+  const f=await fixture(t), old=Buffer.alloc(1200,65), fresh=crypto.randomBytes(1200);
+  await f.store.appendRunLog(f.run.projectId,{...f.input,bytes:old.toString('base64')});
+  const id=f.store.rows("SELECT content_id FROM log_chunks WHERE stream='stdout'")[0].content_id;
+  f.store.db.run("UPDATE contents SET rowid=10001,encoding='binary',data=?,stored_byte_length=? WHERE id=?",[old,old.length,id]);
+  f.store.db.run('UPDATE content_lifecycle_progress SET content_cursor=10001');
+  const first=f.store.prepareStorageColdBatch(64);
+  assert.equal(first.logCursor,4096);
+  f.store.commitStorageColdBatch(first);
+  await f.reopen();
+  await f.store.appendRunLog(f.run.projectId,{...f.input,idempotencyKey:'next',offset:old.length,sequence:1,bytes:fresh.toString('base64')});
+  const freshId=f.store.rows("SELECT content_id FROM log_chunks WHERE stream='stdout' AND sequence=1")[0].content_id;
+  let visits=0,done=false;
+  const read=f.store.content.bind(f.store);
+  f.store.content=key=>{if(key===freshId)visits++;return read(key);};
+  for(let i=0;i<12;i++){
+    const plan=f.store.prepareStorageColdBatch(64);
+    if(!plan.pending){done=true;break;}
+    f.store.commitStorageColdBatch(plan);
+  }
+  assert.ok(done);
+  assert.equal(visits,1);
+  assert.equal(f.store.rows('SELECT encoding FROM contents WHERE id=?',[id])[0].encoding,'gzip:binary');
+  assert.deepEqual(read(freshId),fresh);
+});
+
+test('new log references to previously visited binary content are picked up after restart',async t=>{
+  const f=await fixture(t),bytes=Buffer.alloc(1800,42);
+  const id=f.store.putContent(bytes,'application/octet-stream','binary');
+  f.store.db.run('UPDATE content_lifecycle_progress SET content_cursor=(SELECT MAX(rowid) FROM contents)');
+  const drain=()=>{
+    for(let i=0;i<20;i++){
+      const plan=f.store.prepareStorageColdBatch(64);
+      if(!plan.pending)return;
+      f.store.commitStorageColdBatch(plan);
+    }
+    assert.fail('cold scan did not settle');
+  };
+  drain();
+  assert.equal(f.store.rows('SELECT encoding FROM contents WHERE id=?',[id])[0].encoding,'binary');
+  await f.reopen();
+  f.store.db.run("INSERT INTO log_chunks VALUES(?, 'late', 0, ?, 1, 0)",[f.run.runId,id]);
+  drain();
+  assert.equal(f.store.rows('SELECT encoding FROM contents WHERE id=?',[id])[0].encoding,'gzip:binary');
+  assert.deepEqual(f.store.content(id),bytes);
+});
+
+test('lossless compression does not create reference debt or erase outstanding checks',async t=>{
+  const f=await fixture(t),store=f.store;
+  const ids=Array.from({length:40},(_,i)=>store.putContent(Buffer.from(JSON.stringify({i,text:'test'.repeat(400)})),'application/octet-stream','binary')).sort();
+  for(const [index,id] of ids.entries()){
+    store.db.run("INSERT INTO log_chunks VALUES(?, 'old', ?, ?, 1, ?)",[f.run.runId,index,id,index*2000]);
+    store.db.run('DELETE FROM content_lifecycle_reference_pending WHERE content_id=?',[id]);
+    store.db.run('DELETE FROM content_lifecycle_reference_unpublished WHERE content_id=?',[id]);
+  }
+  store.db.run("UPDATE content_lifecycle_reference_progress SET cursor=?,upper_id=?",[ids[19],ids.at(-1)]);
+  store.db.run('UPDATE contents SET data=data WHERE id=?',[ids[12]]);
+  const before=store.rows('SELECT count(*) n FROM content_lifecycle_reference_pending')[0].n;
+  for(let i=0;i<12;i++){
+    const batch=store.prepareStorageColdBatch(64);
+    if(!batch.pending)break;
+    store.commitStorageColdBatch(batch);
+  }
+  assert.equal(ids.filter(id=>store.rows('SELECT encoding FROM contents WHERE id=?',[id])[0].encoding==='gzip:binary').length,40);
+  assert.equal(store.rows('SELECT count(*) n FROM content_lifecycle_reference_pending')[0].n,before);
+  assert.equal(store.rows('SELECT ready FROM content_lifecycle_reference_pending WHERE content_id=?',[ids[12]])[0].ready,0);
+  assert.equal(store.rows('SELECT cursor FROM content_lifecycle_reference_progress')[0].cursor,ids[19]);
+});

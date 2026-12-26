@@ -497,6 +497,7 @@ function createComputeLane() {
 
 const maintenance = createComputeLane();
 const launch = createComputeLane();
+const storage = createComputeLane();
 const launchContext = new AsyncLocalStorage<boolean>();
 const computeMaintenance = <T>(operation: string, input: Record<string, unknown>): Promise<T> =>
   (launchContext.getStore() ? launch : maintenance).request<T>(operation, input);
@@ -760,14 +761,14 @@ if (configuration.affinity === 'writer-actor') {
     qualifyRunTurnRequest:value=>computeMaintenance('qualify_run_turn_request',{value}),
     verifyContentForPublication: value => computeMaintenance('verify_content_publication', { value }),
     runInputFile: value => computeMaintenance('run_input_file', { value }),
-    prepareStorageRunOutputBatch: limit => computeMaintenance('prepare_storage_run_output_batch', { limit }),
+    prepareStorageRunOutputBatch: limit => storage.request('prepare_storage_run_output_batch', { limit }),
     prepareProjectRetirementPage: value => computeMaintenance('prepare_project_retirement_page', { value }),
     qualifyProjectRetirement: value => computeMaintenance('qualify_project_retirement', { value }),
-    prepareStorageRepairBatch: excludedIds => computeMaintenance('prepare_storage_repair_batch', { searchObjectIds: excludedIds }),
-    prepareStorageReferenceBatch: limit => computeMaintenance('prepare_storage_reference_batch', { limit }),
-    prepareStorageGcBatch: limit => computeMaintenance('prepare_storage_gc_batch', { limit }),
+    prepareStorageRepairBatch: excludedIds => storage.request('prepare_storage_repair_batch', { searchObjectIds: excludedIds }),
+    prepareStorageReferenceBatch: limit => storage.request('prepare_storage_reference_batch', { limit }),
+    prepareStorageGcBatch: limit => storage.request('prepare_storage_gc_batch', { limit }),
     prepareContentPublication: input => computeMaintenance('prepare_content_publication', { input }),
-    prepareStorageColdBatch: limit => computeMaintenance('prepare_storage_cold_batch', { limit }),
+    prepareStorageColdBatch: limit => storage.request('prepare_storage_cold_batch', { limit }),
     digestFile: file => computeMaintenance('digest_file', { file }),
     canonicalize: value => computeMaintenance('canonicalize', { value }),
     inspectBackup: file => computeMaintenance('inspect_backup', { file }),
@@ -1051,7 +1052,7 @@ port.on('message', async (message: { id?: number; request?: RuntimeDataRequest; 
     generationStopping = true;
     for (const pending of internalWriterPending.values()) pending.reject(new Error('runtime_internal_writer_closing'));
     internalWriterPending.clear();
-    maintenanceComputeStopping = Promise.all([maintenance.stop(), launch.stop()]).then(([code]) => code);
+    maintenanceComputeStopping = Promise.all([maintenance.stop(), launch.stop(), storage.stop()]).then(([code]) => code);
     await Promise.allSettled([...generationSnapshotWorkers, ...generationComputeWorkers].map(worker => worker.close()));
     await maintenanceComputeStopping;
     await Promise.allSettled([...generationJobs]);

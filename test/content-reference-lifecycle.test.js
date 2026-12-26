@@ -178,3 +178,26 @@ test('history verifies small records together and never skips a changed or linke
   drain(store);
   assert.equal(store.rows('SELECT target_id FROM content_lifecycle_edges WHERE source_id=?',[ids[19]])[0].target_id,ids[0]);
 });
+
+test('mixed historical references advance in one bounded commit and stop at a concurrent rewrite',t=>{
+  const store=fixture(t);
+  const ids=Array.from({length:64},(_,i)=>'h'+String(i).padStart(3,'0'));
+  for(const [i,id] of ids.entries()){
+    const bytes=Buffer.from(JSON.stringify(i%2?{contentId:'target'+i}:{index:i}));
+    const hash=require('node:crypto').createHash('sha256').update(bytes).digest('hex');
+    store.db.run('INSERT INTO contents VALUES(?,?,?,?,?,?,?,NULL)',[id,hash,'text/plain','utf8',bytes.length,bytes.length,bytes]);
+    store.db.run('DELETE FROM content_lifecycle_reference_unpublished WHERE content_id=?',[id]);
+    if(i%8===0)store.db.run('UPDATE content_lifecycle_reference_pending SET ready=1 WHERE content_id=?',[id]);
+    else store.db.run('DELETE FROM content_lifecycle_reference_pending WHERE content_id=?',[id]);
+  }
+  store.db.run("UPDATE content_lifecycle_reference_progress SET cursor='',upper_id=?,prefer_pending=0",[ids.at(-1)]);
+  store.db.run('INSERT INTO content_lifecycle_edges VALUES(?,?,?)',[ids[3],'target3',-1]);
+  const plan=store.prepareStorageReferenceBatch(64);
+  store.db.run('UPDATE contents SET data=data WHERE id=?',[ids[49]]);
+  const result=store.commitStorageReferenceBatch(plan);
+  assert.equal(store.rows('SELECT cursor FROM content_lifecycle_reference_progress')[0].cursor,ids[48]);
+  assert.equal(result.indexedEdges,23);
+  assert.equal(store.rows('SELECT ready FROM content_lifecycle_reference_pending WHERE content_id=?',[ids[49]])[0].ready,0);
+  drain(store);
+  for(let i=1;i<64;i+=2)assert.equal(store.rows('SELECT target_id FROM content_lifecycle_edges WHERE source_id=?',[ids[i]])[0].target_id,'target'+i);
+});

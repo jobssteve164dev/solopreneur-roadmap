@@ -655,3 +655,18 @@ store.withPreparedContentOwnership(async()=>{
   index(store);drain(store);
   for(const table of ['contents','content_lifecycle_gc_exempt_sources','content_lifecycle_gc_debt','content_lifecycle_prepare_owners','content_lifecycle_prepare_pins','content_lifecycle_release_holds'])assert.equal(store.rows(`SELECT COUNT(*) AS n FROM ${table}`)[0].n,0,table);
 });
+
+test('empty private staging never scans the pending GC queue or content pool', t => {
+  const store=fixture(t);
+  store.activateStorageContentLifecycle();
+  const rows=store.rows.bind(store);
+  let plan;
+  store.rows=(sql,args)=>{
+    if(sql.includes('SELECT p.content_id,q.token FROM content_lifecycle_private_staging'))
+      plan=rows('EXPLAIN QUERY PLAN '+sql,args).map(row=>row.detail);
+    return rows(sql,args);
+  };
+  store.prepareStorageGcBatch(64);
+  assert.match(plan[0],/^SCAN p\b/);
+  assert.ok(!plan.some(detail=>/SCAN [qc]\b|TEMP B-TREE/.test(detail)),plan.join('\n'));
+});

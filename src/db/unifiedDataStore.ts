@@ -241,7 +241,7 @@ interface ContentReferencePublicationFlight {
   summary: Readonly<ContentReferenceSummary>; promise: Promise<void>;
 }
 export interface StorageReferenceBatch {
-  verifiedLeaves?: Array<{ id: string; sha256: string }>;
+  verifiedHistory?: Array<{ id: string; sha256: string; readyVersion: string | null; targets: string[]; existing: boolean }>;
   revision: number; sourceId?: string; sha256?: string; queueVersion?: string; generation?: number; ready?: boolean;
   offset: number; total: number; scanCursor: string | null; targets: string[]; prune: string[];
   complete: boolean; pending: boolean; error?: string;
@@ -258,6 +258,8 @@ export interface DatabaseImportOrderBinding { projectId: string; sourceHash: str
 interface ImportedRecordOrderPlan { id: string; table: string; maximum: number }
 export interface StorageColdBatch {
   logCursor?: number;
+  logUpper?: number;
+  logTail?: number;
   expiredDiagnostic?: { sequence: number; kind: string; occurredAt: string };
   faults: Array<{ id: string; sha256: string; encoding: string; storedData: Uint8Array; error: string }>;
   verified: Array<{ id: string; sha256: string; encoding: string; storedData: Uint8Array }>;
@@ -21445,7 +21447,11 @@ export class UnifiedDataStore {
       batch.scanCursor = next.scanCursor;
       batch.pending = true;
       if (this.isContentRetired(sourceId)) return batch;
-      if (Number(queuedSource?.ready) === 1) { batch.ready = true; return batch; }
+      if (Number(queuedSource?.ready) === 1) {
+        batch.ready = true;
+        if (!job && batch.scanCursor) this.prepareAdjacentHistory(batch, String(state.upper_id), limit);
+        return batch;
+      }
       if (row) {
         let summary = this.contentReferenceSummary;
         if (!summary || summary.sourceId !== sourceId || summary.sha256 !== row.sha256 || summary.queueVersion !== queueVersion) {
@@ -21477,43 +21483,58 @@ export class UnifiedDataStore {
         batch.prune = obsolete.slice(0, limit - batch.targets.length);
         batch.complete = old.length <= limit && obsolete.length === batch.prune.length;
       } else batch.complete = false;
-      // Adjacent historical leaves need no edge writes. Keep large values, queued
-      // updates and records with old edges on the normal resumable path.
-      if (!job && batch.scanCursor && batch.complete && !batch.total && !batch.prune.length && limit > 1) {
-        const leaves: NonNullable<StorageReferenceBatch['verifiedLeaves']> = [];
-        for (const leaf of this.referenceLeafCandidates(sourceId, String(state.upper_id), Math.min(32, limit) - 1)) {
-          if (leaf.blocked || Number(leaf.byte_length) > 4096) break;
-          const id = String(leaf.id);
-          try {
-            const bytes = this.content(id);
-            let value: unknown;
-            try { value = JSON.parse(bytes.toString('utf8')); }
-            catch (error) { if (!(error instanceof SyntaxError)) throw error; }
-            if (value !== undefined && portableContentReferences(value).length) break;
-          } catch (error) {
-            if (error instanceof Error && ['content_integrity_error', 'content_unfinished'].includes(error.message)) break;
-            throw error;
-          }
-          leaves.push({ id, sha256: String(leaf.sha256) });
-        }
-        if (leaves.length) batch.verifiedLeaves = leaves;
-      }
+      if (!job && batch.scanCursor && batch.complete) this.prepareAdjacentHistory(batch, String(state.upper_id), limit);
       return batch;
     });
   }
-  private referenceLeafCandidates(after: string, upper: string, limit: number) {
-    return this.rows(`SELECT c.id,c.sha256,c.byte_length,
-      (EXISTS(SELECT 1 FROM content_lifecycle_reference_pending WHERE content_id=c.id)
-       OR EXISTS(SELECT 1 FROM content_lifecycle_edges WHERE source_id=c.id)
+  private prepareAdjacentHistory(batch: StorageReferenceBatch, upper: string, limit: number): void {
+    if (limit <= 1) return;
+    const page: NonNullable<StorageReferenceBatch['verifiedHistory']> = [];
+    let remaining = limit - batch.targets.length - batch.prune.length;
+    for (const row of this.referenceHistoryPage(batch.scanCursor!, upper, limit - 1, true)) {
+      if (row.blocked) break;
+      const id = String(row.id), readyVersion = row.ready_version === null ? null : String(row.ready_version);
+      let targets: string[] = [];
+      if (readyVersion === null) {
+        if (Number(row.byte_length) > 16384 || String(row.encoding).startsWith('chunked:')) break;
+        try {
+          const bytes = this.contentRangeInSnapshot(id, row, 0, Number(row.byte_length));
+          targets = [...new Set(portableContentReferences(JSON.parse(bytes.toString('utf8'))))];
+        } catch (error) {
+          if (error instanceof Error && error.message === 'content_integrity_error') break;
+          if (!(error instanceof SyntaxError)) throw error;
+        }
+        if (targets.length > remaining) break;
+        if (row.has_edges && !this.referenceTargetsMatch(id, targets)) break;
+        remaining -= targets.length;
+      }
+      page.push({ id, sha256: String(row.sha256), readyVersion, targets, existing: Boolean(row.has_edges) });
+    }
+    if (page.length) batch.verifiedHistory = page;
+  }
+  private referenceTargetsMatch(id: string, targets: string[]): boolean {
+    const expected = new Set(targets);
+    const edges = this.rows('SELECT target_id FROM content_lifecycle_edges WHERE source_id=? LIMIT ?', [id, expected.size + 1]);
+    return edges.length === expected.size && edges.every(edge => expected.has(String(edge.target_id)));
+  }
+  private referenceHistoryPage(after: string, upper: string, limit: number, includeData: boolean) {
+    // Preserve lexical continuity. The writer checks the same ordered page again
+    // before advancing past any entry. Complex or disputed rows use the single-source path.
+    return this.rows(`SELECT c.id,c.sha256,c.byte_length,q.version AS ready_version,
+      ${includeData ? 'c.encoding,c.stored_byte_length,CASE WHEN c.byte_length<=16384 THEN c.data END AS data,' : ''}
+      EXISTS(SELECT 1 FROM content_lifecycle_edges WHERE source_id=c.id) AS has_edges,
+      ((q.ready IS NOT NULL AND q.ready<>1)
        OR EXISTS(SELECT 1 FROM content_lifecycle_reference_preparations WHERE content_id=c.id)
        OR EXISTS(SELECT 1 FROM content_lifecycle_reference_faults WHERE source_id=c.id)
        OR EXISTS(SELECT 1 FROM content_lifecycle_reference_unpublished WHERE content_id=c.id)
        OR EXISTS(SELECT 1 FROM content_lifecycle_gc_members WHERE content_id=c.id)) AS blocked
-      FROM contents c WHERE c.id>? AND c.id<=? ORDER BY c.id LIMIT ?`, [after, upper, limit]);
+      FROM contents c LEFT JOIN content_lifecycle_reference_pending q ON q.content_id=c.id
+      WHERE c.id>? AND c.id<=? ORDER BY c.id LIMIT ?`, [after, upper, limit]);
   }
   public commitStorageReferenceBatch(batch: StorageReferenceBatch): { applied: boolean; indexedEdges: number } {
     if (!batch.sourceId) return { applied: false, indexedEdges: 0 };
-    if (batch.targets.length + batch.prune.length > 128) throw new Error('database_maintenance_limit_invalid');
+    const additional = batch.verifiedHistory?.reduce((n, item) => n + item.targets.length, 0) || 0;
+    if (batch.targets.length + batch.prune.length + additional > 128 || (batch.verifiedHistory?.length || 0) > 127) throw new Error('database_maintenance_limit_invalid');
     return this.transaction(() => {
       const state = this.rows('SELECT revision,upper_id FROM content_lifecycle_reference_progress WHERE id=1')[0];
       const row = this.rows('SELECT sha256 FROM contents WHERE id=?', [batch.sourceId!])[0];
@@ -21526,16 +21547,26 @@ export class UnifiedDataStore {
       for (const target of batch.prune) this.db.run('DELETE FROM content_lifecycle_edges WHERE source_id=? AND target_id=? AND generation<>?', [batch.sourceId!, target, batch.generation!]);
       if (batch.error) this.db.run('INSERT OR REPLACE INTO content_lifecycle_reference_faults VALUES(?,?,?)', [batch.sourceId!, sequence, batch.error]);
       else this.db.run('DELETE FROM content_lifecycle_reference_faults WHERE source_id=?', [batch.sourceId!]);
+      let indexedEdges = batch.targets.length;
       if (batch.complete) {
         if (!batch.error) this.db.run('DELETE FROM content_lifecycle_reference_unpublished WHERE content_id=?', [batch.sourceId!]);
         this.db.run('DELETE FROM content_lifecycle_reference_jobs WHERE source_id=?', [batch.sourceId!]);
         this.db.run('DELETE FROM content_lifecycle_reference_pending WHERE content_id=? AND version=?', [batch.sourceId!, sequence]);
         let cursor = batch.scanCursor;
-        if (cursor && batch.verifiedLeaves?.length) {
-          const current = this.referenceLeafCandidates(cursor, String(state.upper_id), Math.min(31, batch.verifiedLeaves.length));
-          for (const [index, leaf] of current.entries()) {
-            const verified = batch.verifiedLeaves[index];
-            if (leaf.blocked || leaf.id !== verified.id || leaf.sha256 !== verified.sha256) break;
+        if (cursor && batch.verifiedHistory?.length) {
+          const current = this.referenceHistoryPage(cursor, String(state.upper_id), batch.verifiedHistory.length, false);
+          for (const [index, entry] of current.entries()) {
+            const verified = batch.verifiedHistory[index];
+            if (entry.blocked || entry.id !== verified.id || entry.sha256 !== verified.sha256 || entry.ready_version !== verified.readyVersion) break;
+            if (verified.readyVersion !== null) {
+              this.db.run('DELETE FROM content_lifecycle_reference_pending WHERE content_id=? AND version=? AND ready=1', [verified.id, verified.readyVersion]);
+            } else if (verified.existing) {
+              if (!this.referenceTargetsMatch(verified.id, verified.targets)) break;
+            } else {
+              if (entry.has_edges) break;
+              for (const target of verified.targets) this.db.run('INSERT INTO content_lifecycle_edges VALUES(?,?,?)', [verified.id, target, batch.generation!]);
+              indexedEdges += verified.targets.length;
+            }
             cursor = verified.id;
           }
         }
@@ -21546,7 +21577,7 @@ export class UnifiedDataStore {
         [batch.sourceId!, batch.sha256!, sequence, batch.generation!, batch.offset + batch.targets.length, batch.total, batch.scanCursor]);
         this.db.run('UPDATE content_lifecycle_reference_progress SET revision=revision+1 WHERE id=1');
       }
-      return { applied: true, indexedEdges: batch.targets.length };
+      return { applied: true, indexedEdges };
     });
   }
   public prepareStorageColdBatch(limit = 64): StorageColdBatch {
@@ -21578,19 +21609,44 @@ export class UnifiedDataStore {
         FROM content_lifecycle_cold_pending pending
         CROSS JOIN contents INDEXED BY sqlite_autoindex_contents_1 ON contents.id=pending.content_id
         WHERE NOT EXISTS(SELECT 1 FROM content_lifecycle_prepare_pins WHERE content_id=pending.content_id) LIMIT ?`, [limit]);
-      // Older stores may already have passed the entire contents table. Walk the
-      // log index independently so upgrades also reach retained terminal output.
-      const slots = limit - historical.length - dirty.length;
-      if (slots > 0) {
-        const cursor = Number(this.rows("SELECT value FROM database_meta WHERE key='storage_log_cursor'")[0]?.value || 0);
-        const logs = this.rows(`SELECT l.rowid AS log_cursor,c.rowid AS cursor,c.id,c.sha256,c.mime_type,c.encoding,c.byte_length,c.stored_byte_length,
-          EXISTS(SELECT 1 FROM content_lifecycle_prepare_pins WHERE content_id=c.id) AS pinned
-          FROM log_chunks l CROSS JOIN contents c ON c.id=l.content_id WHERE l.rowid>? ORDER BY l.rowid LIMIT ?`, [cursor, slots]);
-        const known = new Set([...historical, ...dirty].map(row => row.id));
-        for (const log of logs) {
-          batch.logCursor = Number(log.log_cursor);
-          if (!known.has(log.id) && log.encoding === 'binary') { dirty.push(log); known.add(log.id); }
+      // A single content can back thousands of log positions. Revisit only the
+      // prefix already processed by older versions, in bounded physical windows.
+      const progress = Object.fromEntries(this.rows(`SELECT key,value FROM database_meta WHERE key IN
+        ('storage_log_content_cursor','storage_log_content_upper','storage_log_tail')`).map(row => [String(row.key),Number(row.value)]));
+      const upper = progress.storage_log_content_upper ?? batch.contentCursor;
+      const cursor = progress.storage_log_content_cursor ?? 0;
+      const known = new Set(dirty.map(row => row.id));
+      let slots = limit - historical.length - dirty.length;
+      if (progress.storage_log_content_upper === undefined) {
+        if (upper || historical.length) {
+          batch.logUpper = upper;
+          batch.logTail = Number(this.rows('SELECT COALESCE(MAX(rowid),0) AS tail FROM log_chunks')[0].tail);
         }
+      } else if (slots > 0) {
+        // Newly appended positions can reuse a binary body visited before it
+        // became a log. New bodies are already covered by the regular cursor.
+        const delta = this.rows(`SELECT l.rowid AS position,c.rowid AS cursor,c.id,c.sha256,c.mime_type,c.encoding,c.byte_length,c.stored_byte_length,
+          EXISTS(SELECT 1 FROM content_lifecycle_prepare_pins WHERE content_id=c.id) AS pinned
+          FROM log_chunks l CROSS JOIN contents c INDEXED BY sqlite_autoindex_contents_1 ON c.id=l.content_id
+          WHERE l.rowid>? ORDER BY l.rowid LIMIT ?`, [progress.storage_log_tail ?? 0,slots]);
+        for (const log of delta) {
+          batch.logTail = Number(log.position);
+          if (Number(log.cursor) <= batch.contentCursor && (Number(log.cursor) <= cursor || Number(log.cursor) > upper)
+            && log.encoding === 'binary' && !known.has(log.id)) {
+            known.add(log.id);
+            dirty.push(log);
+            slots--;
+          }
+        }
+      }
+      if (slots > 0 && cursor < upper) {
+        const end = Math.min(upper, cursor + 4096);
+        const logs = this.rows(`SELECT rowid AS cursor,id,sha256,mime_type,encoding,byte_length,stored_byte_length,
+          EXISTS(SELECT 1 FROM content_lifecycle_prepare_pins WHERE content_id=contents.id) AS pinned
+          FROM contents WHERE rowid>? AND rowid<=? AND mime_type='application/octet-stream'
+          AND encoding='binary' AND byte_length BETWEEN 512 AND 16383 ORDER BY rowid LIMIT ?`, [cursor,end,slots]);
+        batch.logCursor = logs.length === slots ? Number(logs.at(-1)!.cursor) : end;
+        for (const log of logs) if (!known.has(log.id)) dirty.push(log);
       }
       const historicalIds = new Set(historical.map(row => String(row.id)));
       for (const row of [...historical, ...dirty.filter(row => !historicalIds.has(String(row.id))).slice(0, limit - historical.length)]) {
@@ -21600,7 +21656,7 @@ export class UnifiedDataStore {
         if (this.isContentRetired(String(row.id))) continue;
         const smallLog = row.mime_type === 'application/octet-stream' && row.encoding === 'binary'
           && Number(row.byte_length) >= 512 && Number(row.byte_length) < 16384
-          && this.rows('SELECT 1 FROM log_chunks WHERE content_id=? LIMIT 1', [row.id]).length > 0;
+          && this.rows('SELECT 1 FROM log_chunks INDEXED BY content_ref_log_chunks_content_id WHERE content_id=? LIMIT 1', [row.id]).length > 0;
         if (!smallLog && (row.mime_type !== 'application/json' || /^(?:gzip|chunked):/.test(String(row.encoding)) || contentEncodingBase(String(row.encoding)) !== 'utf8' || Number(row.byte_length) < 256 || Number(row.byte_length) > 65536)) continue;
         if (row.pinned) {
           batch.deferred.push({ id: String(row.id), sha256: String(row.sha256) });
@@ -21650,7 +21706,7 @@ export class UnifiedDataStore {
           break;
         }
       }
-      batch.pending = Boolean(batch.expiredDiagnostic || batch.logCursor) || batch.nextContentCursor !== batch.contentCursor || batch.nextReceiptCursor !== batch.receiptCursor || batch.dirty.length > 0 || batch.dirtyReceipts.length > 0;
+      batch.pending = Boolean(batch.expiredDiagnostic || batch.logCursor || batch.logTail !== undefined) || batch.nextContentCursor !== batch.contentCursor || batch.nextReceiptCursor !== batch.receiptCursor || batch.dirty.length > 0 || batch.dirtyReceipts.length > 0;
       return batch;
     });
   }
@@ -21664,8 +21720,10 @@ export class UnifiedDataStore {
     return this.transaction(() => {
       const state = this.rows('SELECT revision,content_cursor,receipt_cursor FROM content_lifecycle_progress WHERE id=1')[0];
       if (Number(state.revision) !== batch.revision || Number(state.content_cursor) !== batch.contentCursor || Number(state.receipt_cursor) !== batch.receiptCursor) return { applied: false, compressedContents: 0, compressedBytes: 0, inlinedReceipts: 0 };
-      if (batch.logCursor) this.db.run(`INSERT INTO database_meta(key,value) VALUES('storage_log_cursor',?)
-        ON CONFLICT(key) DO UPDATE SET value=excluded.value`, [String(batch.logCursor)]);
+      for (const [key,value] of [['storage_log_content_cursor',batch.logCursor],['storage_log_content_upper',batch.logUpper],['storage_log_tail',batch.logTail]] as const) {
+        if (value !== undefined) this.db.run(`INSERT INTO database_meta(key,value) VALUES(?,?)
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value`, [key,String(value)]);
+      }
       const expired = batch.expiredDiagnostic;
       if (expired && this.diagnosticExpired(expired.kind, expired.occurredAt)) {
         this.db.run('DELETE FROM diagnostic_events WHERE sequence=? AND kind=? AND occurred_at=?',
@@ -21701,9 +21759,19 @@ export class UnifiedDataStore {
           continue;
         }
         if (this.rows('SELECT id FROM contents WHERE sha256=? AND mime_type=? AND encoding=? AND id<>?', [item.sha256, row.mime_type, `gzip:${item.encoding}`, item.id]).length) continue;
-        const referencesComplete = this.hasCompleteContentReferenceSummary(item.id);
+        // A verified lossless log conversion leaves the decoded bytes and the
+        // history cursor unchanged. Remove only the ticket this update creates.
+        const unchangedLog = item.encoding === 'binary' && row.mime_type === 'application/octet-stream' &&
+          !this.rows(`SELECT 1 FROM content_lifecycle_reference_pending WHERE content_id=?
+            UNION ALL SELECT 1 FROM content_lifecycle_reference_jobs WHERE source_id=?
+            UNION ALL SELECT 1 FROM content_lifecycle_reference_faults WHERE source_id=?
+            UNION ALL SELECT 1 FROM content_lifecycle_reference_unpublished WHERE content_id=?
+            UNION ALL SELECT 1 FROM content_lifecycle_reference_preparations WHERE content_id=? LIMIT 1`,
+          [item.id,item.id,item.id,item.id,item.id])[0];
+        const referencesComplete = !unchangedLog && this.hasCompleteContentReferenceSummary(item.id);
         this.db.run('UPDATE contents SET encoding=?,stored_byte_length=?,data=? WHERE id=?', [`gzip:${item.encoding}`, item.data.byteLength, Buffer.from(item.data), item.id]);
-        if (referencesComplete) this.db.run('UPDATE content_lifecycle_reference_pending SET ready=1 WHERE content_id=?', [item.id]);
+        if (unchangedLog) this.db.run('DELETE FROM content_lifecycle_reference_pending WHERE content_id=? AND ready=0', [item.id]);
+        else if (referencesComplete) this.db.run('UPDATE content_lifecycle_reference_pending SET ready=1 WHERE content_id=?', [item.id]);
         compressedContents++; compressedBytes += item.storedBytes - item.data.byteLength;
       }
       for (const item of deferred) this.db.run(`INSERT OR IGNORE INTO content_lifecycle_cold_pending
