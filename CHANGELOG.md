@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.663 - 2026-12-26
+
+### Changed
+- Handle a competing exclusive claim during legacy review lease recovery (5f7374e)
+- Scan retained log bodies once, isolate storage work and preserve verified reference state (dc09f28)
+
+### Release Checks
+- Built from repository commits and packaged by the release workflow.
+- Marketplace and Open VSX publishing are handled by CI; Open VSX visibility may lag after publish succeeds.
+
 ## 0.0.662 - 2026-12-25
 
 ### Changed
