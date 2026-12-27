@@ -1273,3 +1273,35 @@ test('settled Pi detail is bounded and native compaction safely re-roots the rec
       { status: 'completed', tipId: 'settled-assistant', finalAssistant: 'answer before compaction' }));
   } finally { database.close(); }
 });
+
+test('terminal operations expire tool detail but keep operation identity and commit replay',async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'solomap-pi-tool-expiry-'));
+  t.after(()=>cleanupExact(root));
+  const database=new UnifiedDataStore(root);
+  try {
+    const owner=database.claimPiExecutionOwner('runtime-tool-expiry');
+    const conversationId='d99364db-5409-4828-ad6c-7a20639cd67c';
+    for(const status of ['failed','running']){
+      const operation=database.admitPiConversationOperation(envelope({conversationId,operationId:status,requestKey:status}),owner);
+      database.admitPiToolInvocation(status,owner,{invocationId:'tool',toolName:'read',arguments:{},replay:'safe'});
+      const storage=database.createPiSessionStorage(operation.sessionId,owner);
+      for(const commitId of ['one','two'])await storage.commit([{kind:'value',op:'set',namespace:'keep',key:status,value:commitId}],
+        {commitId:status+commitId,operationId:status});
+      await storage.close();
+      database.acknowledgePiSessionCommit(operation.sessionId,status,status+'one',owner);
+      if(status==='failed')database.markPiConversationOperation(status,owner,{status:'failed',tipId:null});
+    }
+    const old=Date.now()-31*86400000;
+    for(const table of ['pi_tool_invocations','pi_conversation_operations'])database.db.run('UPDATE '+table+' SET updated_at=?',[old]);
+    database.db.run('UPDATE pi_session_commits SET created_at=?',[old]);
+    for(let i=0;i<20;i++){
+      const batch=database.prepareStorageColdBatch(8);
+      if(!batch.pending)break;
+      database.commitStorageColdBatch(batch);
+    }
+    assert.deepEqual(database.rows('SELECT operation_id FROM pi_tool_invocations').map(x=>x.operation_id),['running']);
+    assert.deepEqual(database.rows('SELECT commit_id FROM pi_session_commits ORDER BY commit_id').map(x=>x.commit_id),['failedone','failedtwo','runningone','runningtwo']);
+    assert.equal(database.rows('SELECT count(*) n FROM pi_conversation_operations')[0].n,2);
+    assert.equal(database.rows("SELECT count(*) n FROM pi_values WHERE namespace='keep'")[0].n,2);
+  } finally { database.close(); }
+});

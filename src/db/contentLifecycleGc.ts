@@ -24,7 +24,7 @@ export interface StorageReclamationOverview {
 }
 export interface StorageGcBatch {
   incarnation: string; revision: number; pending: boolean;
-  action: 'idle' | 'recover' | 'release_holds' | 'scan' | 'start' | 'discard' | 'expand' | 'cancel' | 'clean' | 'seal' | 'purge';
+  action: 'idle' | 'recover' | 'release_holds' | 'scan' | 'leaves' | 'start' | 'discard' | 'expand' | 'cancel' | 'clean' | 'seal' | 'purge';
   groupId?: string; sourceId?: string; cursor?: string; complete?: boolean; rooted?: boolean;
   privateStaging?: boolean; incomingCursor?: string; incomingComplete?: boolean;
   candidates?: Candidate[]; ids?: string[]; chunks?: Array<{ ordinal: number; bytes: number }>;
@@ -39,6 +39,34 @@ export class ContentLifecycleGc {
   constructor(private readonly store: GcStore) {}
   private rooted(id: string): boolean {
     return Boolean(this.store.rows(this.rootSql, contentLifecycleGcRoots.map(() => id))[0]);
+  }
+  // The token selects a fast path only. Both preparation and commit prove
+  // absence of roots and edges independently of the queue entry.
+  private smallLeaf(id: string, token: string): number | undefined {
+    if (token.startsWith('log:')) {
+      const body = this.store.rows(`SELECT stored_byte_length FROM contents WHERE id=?
+        AND mime_type='application/octet-stream' AND encoding IN ('binary','gzip:binary')
+        AND stored_byte_length BETWEEN 1 AND 16384 AND chunk_index_json IS NULL
+        AND NOT EXISTS(SELECT 1 FROM content_chunks WHERE content_id=?)
+        AND NOT EXISTS(SELECT 1 FROM content_lifecycle_edges WHERE target_id=?)
+        AND NOT EXISTS(SELECT 1 FROM content_lifecycle_edges WHERE source_id=?)
+        AND NOT EXISTS(SELECT 1 FROM content_lifecycle_release_holds WHERE content_id=?)`,[id,id,id,id,id])[0];
+      return body ? Number(body.stored_byte_length) : undefined;
+    }
+    const row = this.store.rows(`SELECT stored_byte_length,data FROM contents WHERE id=?
+      AND mime_type='application/json' AND encoding='utf8' AND stored_byte_length BETWEEN 1 AND 512
+      AND NOT EXISTS(SELECT 1 FROM content_lifecycle_edges WHERE target_id=?)
+      AND NOT EXISTS(SELECT 1 FROM content_lifecycle_edges WHERE source_id=?)
+      AND NOT EXISTS(SELECT 1 FROM content_lifecycle_release_holds WHERE content_id=?)`, [id,id,id,id])[0];
+    if (!row || !(row.data instanceof Uint8Array)) return;
+    const text = Buffer.from(row.data).toString('utf8');
+    let requestId: unknown;
+    try { requestId = JSON.parse(text)?.requestId; } catch { return; }
+    if (typeof requestId !== 'string') return;
+    if (this.store.rows(`SELECT 1 FROM requests r JOIN events e ON e.request_id=r.id
+      WHERE r.id=? AND r.status='committed' AND r.result_content_id IS NULL AND r.result_inline_json=?
+      AND e.sequence=r.committed_sequence AND e.kind='run.log_appended' LIMIT 1`, [requestId,text])[0]) return Number(row.stored_byte_length);
+    return undefined;
   }
   private historicalReferencesRemain(): boolean {
     return Boolean(this.store.rows(`SELECT 1 FROM content_lifecycle_reference_progress p WHERE id=1 AND EXISTS
@@ -169,8 +197,17 @@ export class ContentLifecycleGc {
         batch.pending = true; batch.action = 'discard'; batch.candidates = [];
         for (const candidate of candidates) {
           const id = String(candidate.content_id), token = String(candidate.token);
-          if (!this.store.rows('SELECT 1 FROM contents WHERE id=?', [id])[0] || this.rooted(id)) batch.candidates.push({ id, token });
+          if (!this.store.rows('SELECT 1 FROM contents WHERE id=?', [id])[0] || this.rooted(id)) {
+            if (batch.action === 'leaves') break;
+            batch.candidates.push({ id, token });
+          }
           else {
+            if ((!batch.candidates.length || batch.action === 'leaves') && this.smallLeaf(id,token) !== undefined) {
+              batch.action = 'leaves';
+              batch.candidates.push({ id, token });
+              if (batch.candidates.length >= 16) break;
+              continue;
+            }
             if (!batch.candidates.length) { batch.action = 'start'; batch.candidates.push({ id, token }); }
             break;
           }
@@ -248,6 +285,36 @@ export class ContentLifecycleGc {
         case 'scan':
           for (const id of batch.ids || []) db.run(`INSERT OR IGNORE INTO content_lifecycle_gc_pending SELECT ?,? WHERE EXISTS(SELECT 1 FROM contents WHERE id=?)`, [id, randomUUID(), id]);
           db.run('UPDATE content_lifecycle_gc_state SET cursor=? WHERE id=1', [batch.cursor!]); break;
+        case 'leaves': {
+          if (Number(state.recover_exemptions) || this.store.reservationCleanupFailed() || this.indexIncomplete()
+            || this.store.rows('SELECT 1 FROM content_lifecycle_gc_groups LIMIT 1')[0]) return result;
+          const leaves: Array<Candidate & {bytes:number}> = [];
+          for (const { id, token } of batch.candidates || []) {
+            if (!this.store.rows('SELECT 1 FROM content_lifecycle_gc_pending WHERE content_id=? AND token=?',[id,token])[0]
+              || this.rooted(id)) continue;
+            const owner = this.store.reservationOwner(id);
+            if (owner) { this.store.pinReservation(owner,id); continue; }
+            const bytes = this.smallLeaf(id,token);
+            if (bytes === undefined) continue;
+            leaves.push({id,token,bytes});
+          }
+          if (leaves.length) {
+            const groupId = randomUUID();
+            db.run(`INSERT INTO content_lifecycle_gc_groups(id,incarnation,state,pending_members,seed_id,seed_token)
+              VALUES(?,?,'collecting',0,?,?)`,[groupId,state.incarnation,leaves[0].id,leaves[0].token]);
+            for (const leaf of leaves) db.run('INSERT INTO content_lifecycle_gc_members(content_id,group_id,expanded) VALUES(?,?,1)',[leaf.id,groupId]);
+            db.run("UPDATE content_lifecycle_gc_groups SET state='sealed' WHERE id=? AND dirty=0 AND pending_members=0",[groupId]);
+            if (!db.getRowsModified()) throw new Error('content_gc_seal_required');
+            for (const leaf of leaves) {
+              db.run('DELETE FROM contents WHERE id=?', [leaf.id]);
+              result.deletedContents++;
+              result.reclaimedStoredBytes += leaf.bytes;
+            }
+            db.run('DELETE FROM content_lifecycle_gc_groups WHERE id=?',[groupId]);
+          }
+          db.run('UPDATE content_lifecycle_gc_state SET deleted_contents=deleted_contents+?,reclaimed_stored_bytes=reclaimed_stored_bytes+? WHERE id=1', [result.deletedContents, result.reclaimedStoredBytes]);
+          break;
+        }
         case 'discard':
           for (const candidate of batch.candidates || []) db.run('DELETE FROM content_lifecycle_gc_pending WHERE content_id=? AND token=?', [candidate.id, candidate.token]);
           break;

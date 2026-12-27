@@ -187,3 +187,10 @@ test('interactive capture flushes at the byte ceiling instead of growing an unbo
   stream.end();
   await capturing;
 });
+
+test('continuous live terminal refreshes amortize commits after the first visible batch',async()=>{
+  const committed=[],frames=Array(10).fill('\x1b[?25lrefresh');
+  await captureRunLog(chunks(frames,100),{maxDelayMs:160,liveDisplay:true,append:async b=>committed.push(b),forward:async()=>{}});
+  assert.equal(Buffer.concat(committed).toString(),frames.join(''));
+  assert.ok(committed.length<=3,'commits: '+committed.length);
+});

@@ -42,7 +42,10 @@ function appendRunLogContent(projectId, input, binding) {
             const contentId = binding?.contentId || this.putContent(bytes, 'application/octet-stream', 'binary');
             this.db.run('INSERT INTO log_chunks VALUES(?,?,?,?,?,?)', [run.run_id, input.stream, sequence, contentId, now, offset]);
             if (input.stream === 'stdout' || input.stream === 'stderr') {
-                const output = this.readRunLogHead(projectId, input.executionLogId, 'output');
+                // Freeze the v83 physical head too. The v84 logical reader would
+                // already include the stdout row just inserted by this oracle.
+                const tail = this.rows("SELECT sequence,byte_offset,byte_length FROM log_chunks JOIN contents ON contents.id=log_chunks.content_id WHERE run_id=? AND stream='output' ORDER BY sequence DESC LIMIT 1", [run.run_id])[0];
+                const output = { nextSequence: tail ? Number(tail.sequence) + 1 : 0, totalBytes: tail ? Number(tail.byte_offset) + Number(tail.byte_length) : 0 };
                 this.db.run('INSERT INTO log_chunks VALUES(?,?,?,?,?,?)', [run.run_id, 'output', output.nextSequence, contentId, now, output.totalBytes]);
             }
             const committedSequence = Number(this.rows('SELECT COALESCE(MAX(sequence),0)+1 AS next FROM events')[0].next);

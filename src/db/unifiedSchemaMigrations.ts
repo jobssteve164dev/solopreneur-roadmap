@@ -1,6 +1,6 @@
 /** Published migration SQL is immutable; new versions append rather than rewrite V1. */
 import { entityDefinitions } from './unifiedSchema';
-import { contentLifecycleGcSchemaSql, contentLifecycleGcRootTriggers, contentLifecycleGcRoots } from './contentLifecycleGcSchema.js';
+import { sharedOutputReleaseSql, contentLifecycleGcSchemaSql, contentLifecycleGcRootTriggers, contentLifecycleGcRoots } from './contentLifecycleGcSchema.js';
 import { contentLifecycleRepairSchemaSql } from './contentLifecycleRepair.js';
 import { storageRunOutputsSchemaSql } from './storageRunOutputs.js';
 import { generationProjectionTriggersSchemaSql } from './generationProjectionTriggersSchema.js';
@@ -1325,4 +1325,22 @@ WHEN NEW.sequence_namespace IS NOT NULL AND NOT EXISTS(SELECT 1 FROM database_re
 BEGIN SELECT RAISE(ABORT,'record_order_namespace_scope_invalid'); END;
 `).join('\n')}
 ${generationProjectionTriggersSchemaSql}
-` }, { version: 83, sql: contentLifecycleColdAliasesSchemaSql }];
+` }, {
+  version: 83, sql: contentLifecycleColdAliasesSchemaSql
+}, { version: 84, sql: `
+-- Shared stdout prefixes require a reader aware of the new output representation.
+-- Only restart the binary log pass. Keep the append tail and reference proofs.
+UPDATE database_meta SET value='0' WHERE key='storage_log_content_cursor';
+UPDATE database_meta SET value=CAST((SELECT content_cursor FROM content_lifecycle_progress WHERE id=1) AS TEXT)
+ WHERE key='storage_log_content_upper';
+${sharedOutputReleaseSql}
+CREATE TABLE run_terminal_retention(
+ run_id TEXT NOT NULL REFERENCES runs(id),
+ stream TEXT NOT NULL CHECK(stream IN ('stdout','stderr','output')),
+ next_sequence INTEGER NOT NULL CHECK(next_sequence>=0),
+ byte_offset INTEGER NOT NULL CHECK(byte_offset>=0),
+ pending INTEGER NOT NULL CHECK(pending IN (0,1)),
+ source_hash TEXT,
+ PRIMARY KEY(run_id,stream));
+CREATE INDEX terminal_purge_pending ON run_terminal_retention(run_id,stream) WHERE pending=1;
+` }];

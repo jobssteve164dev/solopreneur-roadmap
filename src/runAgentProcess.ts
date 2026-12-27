@@ -263,6 +263,7 @@ async function main(): Promise<void> {
     // Reconnect replay uses committed aggregate offsets, including wrapper stderr.
     const journal = liveDisplay ? new PassThrough({ highWaterMark: runLogBatchMaxBytes }) : stream;
     const capturing = captureRunLog(journal, {
+      liveDisplay,
       ...(maxDelayMs === undefined ? {} : { maxDelayMs }),
       forward: async bytes => {
         if (reconnectServer && (name === 'stdout' || name === 'stderr')) {
@@ -272,7 +273,7 @@ async function main(): Promise<void> {
         if (!liveDisplay) await forward(bytes);
       },
       append: async bytes => {
-        await request('append_run_log', { ...identity, generation, stream: name, sequence, offset, bytes: bytes.toString('base64'), idempotencyKey: `run:${plan.runId}:${generation}:${name}:${sequence}` });
+        await request('append_run_log', { ...identity, generation, stream: name, sequence, offset, ...(liveDisplay ? { compactOutput: true } : {}), bytes: bytes.toString('base64'), idempotencyKey: `run:${plan.runId}:${generation}:${name}:${sequence}` });
         sequence++;
         offset += bytes.length;
       }

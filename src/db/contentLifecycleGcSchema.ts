@@ -335,8 +335,8 @@ function retired(value: string): string {
 function dirty(value: string): string {
   return `UPDATE content_lifecycle_gc_groups SET dirty=1 WHERE dirty=0 AND state IN ('collecting','marking') AND id IN (SELECT group_id FROM content_lifecycle_gc_members WHERE content_id=${value});`;
 }
-function enqueue(value: string): string {
-  return `INSERT INTO content_lifecycle_gc_pending SELECT ${value},lower(hex(randomblob(16)))
+function enqueue(value: string, log = false): string {
+  return `INSERT INTO content_lifecycle_gc_pending SELECT ${value},${log ? "'log:'||" : ""}lower(hex(randomblob(16)))
     WHERE ${value} IS NOT NULL AND EXISTS(SELECT 1 FROM contents WHERE id=${value}) AND NOT ${retired(value)}
     ON CONFLICT(content_id) DO UPDATE SET token=excluded.token;`;
 }
@@ -474,5 +474,19 @@ CREATE TRIGGER content_lifecycle_private_staging_watch AFTER DELETE ON content_l
 END;
 CREATE TRIGGER content_lifecycle_gc_physical_delete BEFORE DELETE ON contents WHEN (SELECT enabled FROM content_lifecycle_gc_state WHERE id=1)=1 AND (SELECT replaying FROM content_lifecycle_replication_guard WHERE id=1)=0 AND NOT ${retired('OLD.id')} BEGIN
  SELECT RAISE(ABORT,'content_gc_seal_required');
+END;
+`;
+
+// Removing a mirror never releases its body while the matching stdout root
+// remains. A subsequent deletion of that last root still queues the content.
+export const sharedOutputReleaseSql = `
+DROP TRIGGER content_lifecycle_gc_log_chunks_content_id_delete;
+CREATE TRIGGER content_lifecycle_gc_log_chunks_content_id_delete AFTER DELETE ON log_chunks
+WHEN (SELECT enabled FROM content_lifecycle_gc_state WHERE id=1)=1
+ AND (SELECT replaying FROM content_lifecycle_replication_guard WHERE id=1)=0
+ AND NOT (OLD.stream='output' AND EXISTS(SELECT 1 FROM log_chunks
+   WHERE run_id=OLD.run_id AND stream='stdout' AND sequence=OLD.sequence AND content_id=OLD.content_id))
+BEGIN
+ ${dirty('OLD.content_id')} ${enqueue('OLD.content_id', true)}
 END;
 `;

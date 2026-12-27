@@ -89,6 +89,7 @@ import { runArtifactKind, runArtifactStorageKind, type RunArtifactKind } from '.
 import { StorageRunOutputs, runOutputRelativePath, type StorageRunOutputBatch } from './storageRunOutputs.js';
 import type { DatabaseSnapshotBinding, DatabaseSnapshotOwner } from './pinnedDatabaseSnapshot.js';
 import { canonicalJson, collectContentReferences, serializeContentWithReferences, stringifyContentWithReferences, summarizeContentBytes, type ContentReferenceSummary } from '../contentReferences.js';
+import { StorageRetention, retentionDays, type RetentionPage } from './storageRetention.js';
 import { ContentLifecycleGc, type StorageGcBatch, type StorageReclamationOverview } from './contentLifecycleGc.js';
 import { ContentLifecycleRepair, contentEncodingBase, type StorageRepairBatch } from './contentLifecycleRepair.js';
 import { assertCandidateImportAuthority, type CandidateImportAuthority } from './candidateImportAuthority.js';
@@ -257,6 +258,7 @@ export interface DatabaseSnapshotFence {
 export interface DatabaseImportOrderBinding { projectId: string; sourceHash: string; requestKey: string }
 interface ImportedRecordOrderPlan { id: string; table: string; maximum: number }
 export interface StorageColdBatch {
+  retention?: RetentionPage;
   logCursor?: number;
   logUpper?: number;
   logTail?: number;
@@ -916,7 +918,7 @@ export function prepareContentForStorage(data: Uint8Array, mimeType: string, enc
     return { sha256, mimeType, encoding: `chunked:${encoding}`, byteLength: bytes.length, storedByteLength: storedOffset,
       data: Buffer.alloc(0), chunkIndexJson: canonical(index), chunks };
   }
-  const compressed = bytes.length >= (compressSmallLog ? 512 : 16384) ? gzipSync(bytes, { level: 1 }) : bytes;
+  const compressed = bytes.length >= (compressSmallLog ? 128 : 16384) ? gzipSync(bytes, { level: 1 }) : bytes;
   const stored = compressed.length < bytes.length * 0.9 ? compressed : bytes;
   return { sha256, mimeType, encoding: stored === bytes ? encoding : `gzip:${encoding}`, byteLength: bytes.length,
     storedByteLength: stored.length, data: Buffer.from(stored), chunkIndexJson: null, chunks: [] };
@@ -1200,6 +1202,10 @@ export class UnifiedDataStore {
   private storageGc?: ContentLifecycleGc;
   private storageRepair?: ContentLifecycleRepair;
   private storageLifecyclePhase = 0;
+  private retention?: StorageRetention;
+  private storageRetention(): StorageRetention {
+    return this.retention ||= new StorageRetention({rows:(sql,values)=>this.rows(sql,values),db:this.db,hasLiveRunProcess:row=>this.hasLiveRunProcess(row)});
+  }
   private readonly diagnosticScan = { operation: 0, error: 0 };
   private storageByproductsPreferCleanup = false;
   private storageAuditRecovery?: { cursor: number; upper: number; done: boolean };
@@ -2805,7 +2811,7 @@ export class UnifiedDataStore {
       FROM ranked JOIN migration_jobs jobs ON jobs.id=ranked.job_id WHERE source_rank=1
     ) SELECT id,args_json,status,error,
       json_remove(progress_json,'$.retainedFiles') AS progress_json,
-      COALESCE(json_array_length(progress_json,'$.retainedFiles'),0) AS retained_file_count,
+      COALESCE(json_array_length(progress_json,'$.retainedFiles'),json_extract(progress_json,'$.retainedFileCount'),0) AS retained_file_count,
       COALESCE(json_array_length(progress_json,'$.conflicts'),0) AS conflict_count
       FROM latest ORDER BY insertion_order`);
     return rows.map(row => ({ jobId: String(row.id), args: JSON.parse(String(row.args_json)), status: row.status as MigrationJob['status'],
@@ -12767,7 +12773,15 @@ export class UnifiedDataStore {
     });
   }
   private checkpointLogSignature(runId:string,stream:string,sequence:number):string {
-    return digest(canonical(this.rows('SELECT l.sequence,l.content_id,l.byte_offset,c.byte_length FROM log_chunks l JOIN contents c ON c.id=l.content_id WHERE l.run_id=? AND l.stream=? AND l.sequence<=? ORDER BY l.sequence',[runId,stream,sequence])));
+    const marker = this.storageRetention().marker(runId,stream);
+    const rows = (name: string, end: number) => this.rows(`SELECT l.sequence,l.content_id,l.byte_offset,c.byte_length
+      FROM log_chunks l CROSS JOIN contents c INDEXED BY sqlite_autoindex_contents_1 ON c.id=l.content_id
+      WHERE l.run_id=? AND l.stream=? AND l.sequence>=? AND l.sequence<=? ORDER BY l.sequence`,[runId,name,marker?.next_sequence ?? 0,end]);
+    if (marker || stream !== 'output') return digest(canonical(rows(stream,sequence)));
+    const first = this.rows("SELECT sequence FROM log_chunks WHERE run_id=? AND stream='output' ORDER BY sequence LIMIT 1",[runId])[0];
+    if (!first || Number(first.sequence)>sequence) return digest(canonical(rows('stdout',sequence)));
+    const suffix = rows('output',sequence);
+    return digest(canonical(first.sequence === 0 ? suffix : rows('stdout',Number(first.sequence)-1).concat(suffix)));
   }
   public planRunCheckpoint(request:RunCheckpointPlanRequest):PreparedRunCheckpointPlan {
     this.assertDataWriteReader(request);
@@ -16461,8 +16475,8 @@ export class UnifiedDataStore {
         const serialized=this.requestResult(previous).toString('utf8');result.replay={result:JSON.parse(serialized) as RunLogResult,serialized};
         if(previous.result_content_id)result.contents.push(this.contentVerificationIdentity(String(previous.result_content_id)));
       }else{
-        const last=this.rows('SELECT sequence,byte_offset,byte_length FROM log_chunks JOIN contents ON contents.id=log_chunks.content_id WHERE run_id=? AND stream=? ORDER BY sequence DESC LIMIT 1',[run.run_id,input.stream])[0];
-        if(input.sequence!==(last?Number(last.sequence)+1:0) || input.offset!==(last?Number(last.byte_offset)+Number(last.byte_length):0))throw new Error('log_sequence_conflict');
+        const head=this.storageRetention().head(String(run.run_id),input.stream);
+        if(input.sequence!==head.nextSequence || input.offset!==head.totalBytes)throw new Error('log_sequence_conflict');
       }
       return result;
     });
@@ -16529,18 +16543,20 @@ export class UnifiedDataStore {
         if (previous.input_hash !== inputHash) throw new Error('idempotency_conflict');
         return JSON.parse(this.requestResult(previous).toString('utf8'));
       }
-      const last = this.rows('SELECT sequence,byte_offset,byte_length FROM log_chunks JOIN contents ON contents.id=log_chunks.content_id WHERE run_id=? AND stream=? ORDER BY sequence DESC LIMIT 1', [run.run_id, input.stream])[0];
-      const sequence = last ? Number(last.sequence) + 1 : 0;
-      const offset = last ? Number(last.byte_offset) + Number(last.byte_length) : 0;
+      const {nextSequence:sequence,totalBytes:offset,retainedFrom} = this.storageRetention().head(String(run.run_id),input.stream);
       if (input.sequence !== sequence || input.offset !== offset) throw new Error('log_sequence_conflict');
       check();
       const requestId = crypto.randomUUID();
       const now = Date.now();
       this.db.run('INSERT INTO requests(actor_id,idempotency_key,id,input_hash,status) VALUES(?,?,?,?,?)', [this.actorId, input.idempotencyKey, requestId, inputHash, 'pending']);
       const contentId = prepared.body.contentId;
+      const mirror = input.stream === 'stdout' || input.stream === 'stderr';
+      // Until the first interleaving, stdout already has the exact aggregate offsets.
+      const shared = input.stream === 'stdout' && input.compactOutput === true && retainedFrom === undefined &&
+        !this.rows("SELECT 1 FROM log_chunks WHERE run_id=? AND stream='output' LIMIT 1", [run.run_id])[0];
+      const output = mirror && !shared ? this.readRunLogHead(projectId, input.executionLogId, 'output') : undefined;
       this.db.run('INSERT INTO log_chunks VALUES(?,?,?,?,?,?)', [run.run_id, input.stream, sequence, contentId, now, offset]);
-      if (input.stream === 'stdout' || input.stream === 'stderr') {
-        const output = this.readRunLogHead(projectId, input.executionLogId, 'output');
+      if (output) {
         this.db.run('INSERT INTO log_chunks VALUES(?,?,?,?,?,?)', [run.run_id, 'output', output.nextSequence, contentId, now, output.totalBytes]);
       }
       const committedSequence = Number(this.rows('SELECT COALESCE(MAX(sequence),0)+1 AS next FROM events')[0].next);
@@ -16551,29 +16567,64 @@ export class UnifiedDataStore {
       return result;
     });
   }
-  public readRunLog(projectId: string, input: { executionLogId: number; stream: string; offset?: number; limit?: number }): { bytes: string; offset: number; totalBytes: number; nextOffset: number | null } {
+  // The first physical output sequence seals the shared prefix. Old and imported
+  // streams beginning at zero keep their original query and ordering.
+  private logSource(runId: string, stream: string): string {
+    const marker = this.storageRetention().marker(runId,stream);
+    if (marker) return `(SELECT * FROM log_chunks WHERE sequence>=${Number(marker.next_sequence)})`;
+    if (stream !== 'output') return 'log_chunks';
+    const first = this.rows("SELECT sequence FROM log_chunks WHERE run_id=? AND stream='output' ORDER BY sequence LIMIT 1", [runId])[0];
+    if (first && first.sequence === 0) return 'log_chunks';
+    const end = first ? Number(first.sequence) : Number.MAX_SAFE_INTEGER;
+    if (!Number.isSafeInteger(end) || end < 0) throw new Error('invalid_log_sequence');
+    return `(SELECT run_id,'output' AS stream,sequence,content_id,recorded_at,byte_offset
+      FROM log_chunks WHERE stream='stdout' AND sequence<${end}
+      UNION ALL SELECT * FROM log_chunks WHERE stream='output')`;
+  }
+  public readRunLog(projectId: string, input: { executionLogId: number; stream: string; offset?: number; limit?: number }): { bytes: string; offset: number; totalBytes: number; retainedFrom?: number; nextOffset: number | null } {
     return this.readTransaction(() => this.readRunLogInSnapshot(projectId, input));
   }
-  private readRunLogInSnapshot(projectId: string, input: { executionLogId: number; stream: string; offset?: number; limit?: number }): { bytes: string; offset: number; totalBytes: number; nextOffset: number | null } {
+  private readRunLogInSnapshot(projectId: string, input: { executionLogId: number; stream: string; offset?: number; limit?: number }): { bytes: string; offset: number; totalBytes: number; retainedFrom?: number; nextOffset: number | null } {
     const run = this.runControl(projectId, input.executionLogId);
     const offset = input.offset ?? 0;
     const limit = input.limit ?? 65536;
     if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 1048576) throw new Error('invalid_log_page');
-    const last = this.rows('SELECT byte_offset,byte_length FROM log_chunks JOIN contents ON contents.id=log_chunks.content_id WHERE run_id=? AND stream=? ORDER BY sequence DESC LIMIT 1', [run.run_id, input.stream])[0];
-    const totalBytes = last ? Number(last.byte_offset) + Number(last.byte_length) : 0;
+    const {totalBytes,retainedFrom} = this.readRunLogHead(projectId, input.executionLogId, input.stream);
+    if (retainedFrom !== undefined && offset < retainedFrom) {
+      return {bytes:'',offset,totalBytes,retainedFrom,nextOffset:retainedFrom<totalBytes ? retainedFrom : null};
+    }
     if (offset > totalBytes) throw new Error('invalid_log_offset');
     const end = Math.min(totalBytes, offset + limit);
-    const parts = this.rows('SELECT content_id,byte_offset,sha256,mime_type,byte_length,stored_byte_length,encoding,chunk_index_json FROM log_chunks JOIN contents ON contents.id=log_chunks.content_id WHERE run_id=? AND stream=? AND byte_offset<? AND byte_offset+byte_length>? ORDER BY sequence', [run.run_id, input.stream, end, offset])
+    // Resolve the physical ranges before seeking. Sorting a union of both streams
+    // would visit every earlier frame on each reconnect.
+    const first = input.stream === 'output' ? this.rows(
+      "SELECT byte_offset FROM log_chunks WHERE run_id=? AND stream='output' ORDER BY sequence LIMIT 1",[run.run_id])[0] : undefined;
+    const split = input.stream === 'output' ? Number(first?.byte_offset ?? totalBytes) : 0;
+    const ranges = [
+      {stream:'stdout', start:offset, stop:Math.min(split,end)},
+      {stream:input.stream, start:Math.max(split,offset), stop:end}
+    ];
+    const parts = ranges.flatMap(range => {
+      if (range.start >= range.stop) return [];
+      const start = this.rows(`SELECT byte_offset FROM log_chunks INDEXED BY log_chunks_order
+        WHERE run_id=? AND stream=? AND byte_offset<=? ORDER BY byte_offset DESC LIMIT 1`,
+        [run.run_id,range.stream,range.start])[0]?.byte_offset ?? range.start;
+      return this.rows(`SELECT content_id,byte_offset,sha256,mime_type,byte_length,stored_byte_length,encoding,chunk_index_json
+        FROM log_chunks INDEXED BY log_chunks_order CROSS JOIN contents ON contents.id=content_id
+        WHERE run_id=? AND stream=? AND byte_offset>=? AND byte_offset<? ORDER BY byte_offset`,
+        [run.run_id,range.stream,start,range.stop]);
+    })
       .map(row => {
         const chunkOffset = Number(row.byte_offset), chunkLength = Number(row.byte_length);
         return this.contentRange(String(row.content_id), row, Math.max(0, offset - chunkOffset), Math.min(chunkLength, end - chunkOffset));
       });
     return { bytes: Buffer.concat(parts).toString('base64'), offset, totalBytes, nextOffset: end < totalBytes ? end : null };
   }
-  public readRunLogHead(projectId: string, executionLogId: number, stream: string): { nextSequence: number; totalBytes: number } {
-    const run = this.runControl(projectId, executionLogId);
-    const last = this.rows('SELECT sequence,byte_offset,byte_length FROM log_chunks JOIN contents ON contents.id=log_chunks.content_id WHERE run_id=? AND stream=? ORDER BY sequence DESC LIMIT 1', [run.run_id, stream])[0];
-    return { nextSequence: last ? Number(last.sequence) + 1 : 0, totalBytes: last ? Number(last.byte_offset) + Number(last.byte_length) : 0 };
+  public readRunLogHead(projectId: string, executionLogId: number, stream: string) {
+    return this.readTransaction(() => {
+      const run = this.runControl(projectId, executionLogId);
+      return this.storageRetention().head(String(run.run_id),stream);
+    });
   }
   public reserveRunInputMaterialization(projectId: string, executionLogId: number, generation: number): { path: string; sha256: string; size: number } {
     return this.transaction(() => {
@@ -18580,8 +18631,9 @@ export class UnifiedDataStore {
             const state=this.readRunState(context.projectId,context.executionLogId);if(state.status.historicalSourceHash===context.sourceHash)return;
             const hashes=context.hashes,sourceIdentity={source:context.source,status:input.status,binding:input.binding,prompt:hashes.prompt,command:hashes.command,output:hashes.output,...(input.outputSource?{outputSource:input.outputSource}:{}),...(input.nativeTranscript?{nativeSource:input.nativeTranscript.source}:{}),workspaceBefore:hashes.workspaceBefore,changes:hashes.changes,roadmapBackup:hashes.roadmapBackup},previousChanges=artifacts.refreshed.find(item=>item.documentPurpose==='changes');
             artifacts.previousSourceHash=digest(canonical({...sourceIdentity,output:artifacts.appended!.archived.hash,...(previousChanges?{changes:previousChanges.archived.hash}:{}),...(input.legacyCompletion?{completionSource:input.legacyCompletion.source}:{})}));
-            const chunks=this.rows('SELECT sequence,byte_offset,content_id,byte_length FROM log_chunks JOIN contents ON contents.id=log_chunks.content_id WHERE run_id=? AND stream=\'output\' ORDER BY sequence',[state.runId]);let offset=0;
-            const exact=chunks.every((chunk,index)=>{const bytes=this.content(String(chunk.content_id)),matches=Number(chunk.sequence)===index && Number(chunk.byte_offset)===offset && Number(chunk.byte_length)===bytes.length && bytes.equals(oldOutput!.subarray(offset,offset+bytes.length));offset+=bytes.length;return matches;}) && offset===oldOutput!.length;
+            const retired=this.storageRetention().marker(state.runId,'output');
+            const chunks=this.rows(`SELECT sequence,byte_offset,content_id,byte_length FROM ${this.logSource(state.runId,'output')} JOIN contents ON contents.id=content_id WHERE run_id=? AND stream=\'output\' ORDER BY sequence`,[state.runId]);let offset=Number(retired?.byte_offset || 0);
+            const exact=(!retired?.source_hash || digest(oldOutput!.subarray(0,offset))===retired.source_hash) && chunks.every((chunk,index)=>{const bytes=this.content(String(chunk.content_id)),matches=Number(chunk.sequence)===index+Number(retired?.next_sequence || 0) && Number(chunk.byte_offset)===offset && Number(chunk.byte_length)===bytes.length && bytes.equals(oldOutput!.subarray(offset,offset+bytes.length));offset+=bytes.length;return matches;}) && offset===oldOutput!.length;
             const changesPurpose=previousChanges?workspaceDocumentPurpose(state.turnId,'changes'):'',currentChanges=previousChanges?this.readRunDocument(context.projectId,context.executionLogId,changesPurpose):null;
             artifacts.formalOutput={chunks,exact,changesPurpose,currentChanges:currentChanges?{objectId:currentChanges.objectId,revision:currentChanges.revision,hash:currentChanges.hash}:null};
           }catch(value){artifacts.formalFailure=failure(value);result.failure={point,...artifacts.formalFailure};}});
@@ -18604,7 +18656,7 @@ export class UnifiedDataStore {
     if(request.artifacts){const context=request.artifacts;this.transaction(()=>{
       verification.register(token,4,context.projectId,String(context.executionLogId),true);controlBefore=this.rows('SELECT * FROM run_control WHERE project_id=? AND execution_log_id=?',[context.projectId,context.executionLogId])[0] || null;
       if(controlBefore){
-        const runId=String(controlBefore.run_id);verification.register(token,5,runId,'output',true);const row=this.rows('SELECT revision FROM objects WHERE id=?',[runId])[0];heads.register(headToken!,[{id:runId,revision:row?Number(row.revision):null}]);
+        const runId=String(controlBefore.run_id);verification.register(token,5,runId,'output',true);verification.register(token,5,runId,'stdout',true);const row=this.rows('SELECT revision FROM objects WHERE id=?',[runId])[0];heads.register(headToken!,[{id:runId,revision:row?Number(row.revision):null}]);
         if(Array.isArray(request.input.refreshedArtifacts) && request.input.refreshedArtifacts.some(item=>item?.documentPurpose==='changes')){const purpose=workspaceDocumentPurpose(String(controlBefore.current_turn_id),'changes');verification.register(token,6,runId,purpose,true);const mapping=this.rows('SELECT object_id FROM run_documents WHERE run_id=? AND purpose=?',[runId,purpose])[0];if(mapping){const head=this.rows('SELECT revision FROM objects WHERE id=?',[mapping.object_id])[0];heads.register(headToken!,[{id:String(mapping.object_id),revision:head?Number(head.revision):null}]);}}
       }
       const targets=[...(request.input.appendedOutputSource?[{executionLogId:request.input.appendedOutputArtifactExecutionLogId ?? context.executionLogId,key:request.input.appendedOutputSource.key}]:[]),...(Array.isArray(request.input.refreshedArtifacts)?request.input.refreshedArtifacts.map(item=>({executionLogId:item?.artifactExecutionLogId,key:item?.source?.key})):[])];
@@ -18747,10 +18799,19 @@ export class UnifiedDataStore {
         const metadata=read(request.metadata);result.completion=!metadata.historicalCompletionSource && metadata.historicalSourceHash===digest(canonical(this.historicalRunSourceIntentValue(request.completion)));
       }else if(request.phase==='olderOutput'){
         const metadata=read(request.metadata),formal=crypto.createHash('sha256');
-        for (const row of this.rows("SELECT content_id FROM log_chunks WHERE run_id=? AND stream='output' ORDER BY sequence",[request.runId])) {
+        for (const row of this.rows(`SELECT content_id FROM ${this.logSource(request.runId,'output')} WHERE run_id=? AND stream='output' ORDER BY sequence`,[request.runId])) {
           formal.update(this.content(String(row.content_id)));
         }
-        const previous={...this.historicalRunSourceIntentValue(request.intent),output:formal.digest('hex'),outputSource:metadata.historicalOutputSource};
+        const head=this.storageRetention().head(request.runId,'output');
+        // A legacy multi-block output may no longer have a stored digest.
+        // Accept the projected prefix only if the original source identity
+        // (including the digest, command and binding) still verifies below.
+        const retiredHash=head.retainedFrom===head.totalBytes
+          ? this.storageRetention().marker(request.runId,'output')?.source_hash
+            ?? (request.projectedPrefix?.length===head.retainedFrom && request.projectedPrefix
+              ? digest(Buffer.from(request.projectedPrefix)) : null)
+          : null;
+        const previous={...this.historicalRunSourceIntentValue(request.intent),output:retiredHash || formal.digest('hex'),outputSource:metadata.historicalOutputSource};
         result.olderOutputAccepted=metadata.historicalSourceHash===digest(canonical({...previous,...(metadata.historicalCompletionSource?{completionSource:metadata.historicalCompletionSource}:{})}));
       }else if(request.phase==='mutation'){
         result.inputHash=digest(canonical(request.input));const saved=this.runReportRequestHeader(request.actorId,request.key);result.request=saved;result.requests.push({key:request.key,value:saved});if(saved){if(saved.input_hash!==result.inputHash)throw new Error('idempotency_conflict');const bytes=this.requestResult(saved),receipt=JSON.parse(bytes.toString('utf8')) as WriteReceipt;result.replay={receipt,serialized:bytes.toString('utf8'),request:saved,contents:saved.result_content_id?[this.contentVerificationIdentity(String(saved.result_content_id))]:[]};}
@@ -18916,11 +18977,11 @@ export class UnifiedDataStore {
       }
       if(!value.selection.append && !value.selection.completion){
         if (value.selection.olderOutputCandidate) {
-          this.transaction(() => verification.register(token,5,selected.runId,'output',true));
+          this.transaction(() => { for (const stream of ['output','stdout']) verification.register(token,5,selected.runId,stream,true); });
           let cursor: number | null = null;
           for (;;) {
             const page: Record<string,SqlValue>[] = this.rows(
-              `SELECT sequence,content_id FROM log_chunks WHERE run_id=? AND stream='output'${cursor === null ? '' : ' AND sequence>?'} ORDER BY sequence LIMIT 128`,
+              `SELECT sequence,content_id FROM ${this.logSource(selected.runId,'output')} WHERE run_id=? AND stream='output'${cursor === null ? '' : ' AND sequence>?'} ORDER BY sequence LIMIT 128`,
               cursor === null ? [selected.runId] : [selected.runId,cursor]
             );
             for (const row of page) observe(String(row.content_id),'existing:formal-output');
@@ -18929,7 +18990,9 @@ export class UnifiedDataStore {
             await new Promise<void>(resolve => setImmediate(resolve));
             check();
           }
-          const older=await bind({...identity,phase:'olderOutput',metadata:content(String(value.selection.control!.metadata_content_id)),runId:selected.runId,intent:{source,status:input.status,binding:input.binding,hashes:prepared.hashes!,...(input.outputSource?{outputSource:input.outputSource}:{}),...(input.nativeTranscript?{nativeSource:input.nativeTranscript.source}:{})}});
+          const marker=this.storageRetention().marker(selected.runId,'output');
+          const projectedPrefix=marker && !marker.source_hash ? input.output.subarray(0,Number(marker.byte_offset)) : undefined;
+          const older=await bind({...identity,phase:'olderOutput',projectedPrefix,metadata:content(String(value.selection.control!.metadata_content_id)),runId:selected.runId,intent:{source,status:input.status,binding:input.binding,hashes:prepared.hashes!,...(input.outputSource?{outputSource:input.outputSource}:{}),...(input.nativeTranscript?{nativeSource:input.nativeTranscript.source}:{})}});
           if (older.failure) value.failures.set('olderOutput',older.failure);
           value.selection.olderOutputAccepted=older.olderOutputAccepted;
         }
@@ -19197,7 +19260,7 @@ export class UnifiedDataStore {
                   this.bindRunArtifact(projectId,{executionLogId,relativePath:item.source.key,hash:item.captured.hash,mimeType:item.archived.mimeType},item.kind,this.historicalExistingField(publication,`artifact:${index}`));
                   if(item.documentPurpose==='changes'){const document=publication.documents.get(index),error=document?.failure || publication.failures.get(`document:${index}`);if(error)this.throwGrowthStageFailure(error);if(!document)throw new Error('historical_existing_document_missing');if(document.handle)document.handle.commitNative();else document.commit!();}
                 }
-                this.db.run('INSERT INTO log_chunks VALUES(?,?,?,?,?,?)',[state.runId,'output',outputChunks.length,this.historicalExistingField(publication,'tail'),Date.now(),archived.byteLength]);
+                this.db.run('INSERT INTO log_chunks VALUES(?,?,?,?,?,?)',[state.runId,'output',outputChunks.length+Number(this.storageRetention().marker(state.runId,'output')?.next_sequence || 0),this.historicalExistingField(publication,'tail'),Date.now(),archived.byteLength]);
                 this.db.run('UPDATE run_control SET metadata_content_id=? WHERE run_id=?',[this.historicalExistingField(publication,'metadata'),state.runId]);
                 this.db.run('UPDATE objects SET revision=revision+1,updated_at=? WHERE id=?',[publication.time,state.runId]);this.saveRunControlRevision(state.runId);
                 const error=publication.failures.get('body');if(error)this.throwGrowthStageFailure(error);if(!publication.body?.object)throw new Error('historical_existing_body_missing');return publication.body.object;
@@ -21644,7 +21707,7 @@ export class UnifiedDataStore {
         const logs = this.rows(`SELECT rowid AS cursor,id,sha256,mime_type,encoding,byte_length,stored_byte_length,
           EXISTS(SELECT 1 FROM content_lifecycle_prepare_pins WHERE content_id=contents.id) AS pinned
           FROM contents WHERE rowid>? AND rowid<=? AND mime_type='application/octet-stream'
-          AND encoding='binary' AND byte_length BETWEEN 512 AND 16383 ORDER BY rowid LIMIT ?`, [cursor,end,slots]);
+          AND encoding='binary' AND byte_length BETWEEN 128 AND 16383 ORDER BY rowid LIMIT ?`, [cursor,end,slots]);
         batch.logCursor = logs.length === slots ? Number(logs.at(-1)!.cursor) : end;
         for (const log of logs) if (!known.has(log.id)) dirty.push(log);
       }
@@ -21655,7 +21718,7 @@ export class UnifiedDataStore {
         if (dirty.some(item => item.id === row.id)) batch.dirty.push({ id: String(row.id), sha256: String(row.sha256) });
         if (this.isContentRetired(String(row.id))) continue;
         const smallLog = row.mime_type === 'application/octet-stream' && row.encoding === 'binary'
-          && Number(row.byte_length) >= 512 && Number(row.byte_length) < 16384
+          && Number(row.byte_length) >= 128 && Number(row.byte_length) < 16384
           && this.rows('SELECT 1 FROM log_chunks INDEXED BY content_ref_log_chunks_content_id WHERE content_id=? LIMIT 1', [row.id]).length > 0;
         if (!smallLog && (row.mime_type !== 'application/json' || /^(?:gzip|chunked):/.test(String(row.encoding)) || contentEncodingBase(String(row.encoding)) !== 'utf8' || Number(row.byte_length) < 256 || Number(row.byte_length) > 65536)) continue;
         if (row.pinned) {
@@ -21706,14 +21769,15 @@ export class UnifiedDataStore {
           break;
         }
       }
-      batch.pending = Boolean(batch.expiredDiagnostic || batch.logCursor || batch.logTail !== undefined) || batch.nextContentCursor !== batch.contentCursor || batch.nextReceiptCursor !== batch.receiptCursor || batch.dirty.length > 0 || batch.dirtyReceipts.length > 0;
+      batch.retention = this.storageRetention().prepare(limit);
+      batch.pending = Boolean(batch.retention.expire || batch.retention.purge || batch.retention.tools?.length || batch.retention.migration || batch.retention.output || batch.expiredDiagnostic || batch.logCursor || batch.logTail !== undefined) || batch.nextContentCursor !== batch.contentCursor || batch.nextReceiptCursor !== batch.receiptCursor || batch.dirty.length > 0 || batch.dirtyReceipts.length > 0;
       return batch;
     });
   }
   private diagnosticExpired(kind: string, occurredAt: string): boolean {
     const time = Date.parse(occurredAt);
     return Number.isFinite(time) && new Date(time).toISOString() === occurredAt
-      && time < Date.now() - (kind === 'operation' ? 7 : 30) * 86_400_000;
+      && time < Date.now() - (kind === 'operation' ? retentionDays.operation : retentionDays.error) * 86_400_000;
   }
   public commitStorageColdBatch(batch: StorageColdBatch): { applied: boolean; compressedContents: number; compressedBytes: number; inlinedReceipts: number } {
     if (!batch.pending) return { applied: false, compressedContents: 0, compressedBytes: 0, inlinedReceipts: 0 };
@@ -21724,6 +21788,7 @@ export class UnifiedDataStore {
         if (value !== undefined) this.db.run(`INSERT INTO database_meta(key,value) VALUES(?,?)
           ON CONFLICT(key) DO UPDATE SET value=excluded.value`, [key,String(value)]);
       }
+      if (batch.retention) this.storageRetention().commit(batch.retention);
       const expired = batch.expiredDiagnostic;
       if (expired && this.diagnosticExpired(expired.kind, expired.occurredAt)) {
         this.db.run('DELETE FROM diagnostic_events WHERE sequence=? AND kind=? AND occurred_at=?',
@@ -21861,7 +21926,7 @@ export class UnifiedDataStore {
     const repairResult = commit(()=>this.commitStorageRepairBatch(repair));
     const batch = await compute.prepareStorageColdBatch(limit);
     const committed = commit(()=>this.commitStorageColdBatch(batch));
-    return { ...committed, pending: batch.pending || recovered.pending || repairResult.pending || audit.pending || contentWatchReleasePending || proofReleasePending || checkpointProofReleasePending || observerParserReleasePending || projectProofReleasePending || externalMemoryProofReleasePending || globalPromptProofReleasePending || reviewPrepareProofReleasePending || reviewPrepareContextReleasePending || stateSourceProofReleasePending || growthStageProofReleasePending || growthStageCaptureReleasePending || growthStageInputReleasePending || this.retiredGrowthStageInputs.size>0 || archiveSourceProofReleasePending, applied: committed.applied || audit.recovered > 0 };
+    return { ...committed, pending: batch.pending || !!batch.retention?.more || recovered.pending || repairResult.pending || audit.pending || contentWatchReleasePending || proofReleasePending || checkpointProofReleasePending || observerParserReleasePending || projectProofReleasePending || externalMemoryProofReleasePending || globalPromptProofReleasePending || reviewPrepareProofReleasePending || reviewPrepareContextReleasePending || stateSourceProofReleasePending || growthStageProofReleasePending || growthStageCaptureReleasePending || growthStageInputReleasePending || this.retiredGrowthStageInputs.size>0 || archiveSourceProofReleasePending, applied: committed.applied || audit.recovered > 0 };
   }
   private storageRunOutputs(): StorageRunOutputs {
     return new StorageRunOutputs({ db: this.db, rows: (sql, values) => this.rows(sql, values),

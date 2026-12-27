@@ -17,7 +17,7 @@ export interface HistoricalRunCompletionIntent extends HistoricalRunSourceIntent
 export type HistoricalRunExistingRequest = DataWriteDatabaseIdentity & (
  {phase:'select';projectId:string;executionLogId:number;taskId:string;sourceHash:string;source:DataWriteImportSource;outputSource?:DataWriteImportSource;artifacts?:PreparedHistoricalRunArtifacts}
  | {phase:'completionIntent';metadata:ContentVerificationRequest;completion:HistoricalRunCompletionIntent}
- | {phase:'olderOutput';metadata:ContentVerificationRequest;runId:string;intent:HistoricalRunSourceIntent}
+ | {phase:'olderOutput';projectedPrefix?:Uint8Array;metadata:ContentVerificationRequest;runId:string;intent:HistoricalRunSourceIntent}
  | {phase:'mutation';actorId:string;key:string;input:unknown}
  | {phase:'metadata';metadata:ContentVerificationRequest;sourceHash:string;outputByteLength:number;updates:Record<string,unknown>}
  | {phase:'completionMetadata';metadata:ContentVerificationRequest;sourceHash:string;completionSource:DataWriteImportSource;decision:Record<string,unknown>;mayNormalize:boolean}

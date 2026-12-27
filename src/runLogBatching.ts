@@ -3,6 +3,7 @@ export interface RunLogCaptureOptions {
   forward: (bytes: Buffer) => Promise<void>;
   maxBytes?: number;
   maxDelayMs?: number;
+  liveDisplay?: boolean;
 }
 
 export const runLogBatchMaxBytes = 256 * 1024;
@@ -47,11 +48,13 @@ export async function captureRunLog(stream: AsyncIterable<unknown>, options: Run
   let pending: Buffer[] = [];
   let pendingBytes = 0;
   let deadline = 0;
+  let lastFlush = 0;
   const flush = async (): Promise<void> => {
     if (!pendingBytes) return;
     const bytes = Buffer.concat(pending, pendingBytes);
     await options.append(bytes);
     await options.forward(bytes);
+    lastFlush = Date.now();
     pending = [];
     pendingBytes = 0;
     deadline = 0;
@@ -74,7 +77,12 @@ export async function captureRunLog(stream: AsyncIterable<unknown>, options: Run
       next = iterator.next();
       const bytes = Buffer.isBuffer(item.result.value) ? item.result.value : Buffer.from(item.result.value as Uint8Array);
       if (pendingBytes && pendingBytes + bytes.length > maxBytes) await flush();
-      if (!pendingBytes) deadline = Date.now() + maxDelayMs;
+      if (!pendingBytes) {
+        // PTY preview is independent of durability. Keep first/isolated frames fast.
+        const now = Date.now();
+        deadline = now + (options.liveDisplay && lastFlush && now - lastFlush < maxDelayMs
+          ? Math.max(maxDelayMs, runLogBatchMaxDelayMs) : maxDelayMs);
+      }
       pending.push(bytes);
       pendingBytes += bytes.length;
       if (pendingBytes >= maxBytes) await flush();

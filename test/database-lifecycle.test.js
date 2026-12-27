@@ -26,7 +26,7 @@ async function fixture(t) {
   await ops({ operation: 'accept_roadmap_csv', input: { root: project } });
   const run = await ops({ operation: 'prepare_run', input: { root: project, executionLogId: 1, nodeId: 'step', runKind: 'step', prompt: '完整输入', command: 'fixture', userMessage: '完整输入', metadata: { interactiveSession: true }, idempotencyKey: 'prepare' } });
   const input = { executionLogId: 1, generation: run.generation, stream: 'stdout', sequence: 0, offset: 0, bytes: Buffer.from('原文🌿\n').toString('base64'), idempotencyKey: 'log-0' };
-  return { get store() { return store; }, root, project, base, run, input, async reopen() {
+  return { get store() { return store; }, get ops() { return ops; }, root, project, base, run, input, async reopen() {
     await ops.close(); store.close(); store = new UnifiedDataStore(root); ops = createRuntimeDataOperations(store);
   } };
 }
@@ -530,4 +530,308 @@ test('lossless compression does not create reference debt or erase outstanding c
   assert.equal(store.rows('SELECT count(*) n FROM content_lifecycle_reference_pending')[0].n,before);
   assert.equal(store.rows('SELECT ready FROM content_lifecycle_reference_pending WHERE content_id=?',[ids[12]])[0].ready,0);
   assert.equal(store.rows('SELECT cursor FROM content_lifecycle_reference_progress')[0].cursor,ids[19]);
+});
+
+test('interactive stdout shares one physical prefix with output across restart, stderr and retries',async t=>{
+  const f=await fixture(t), id=f.run.projectId;
+  const append=(stream,sequence,offset,value)=>f.store.appendRunLog(id,{...f.input,compactOutput:true,stream,sequence,offset,bytes:Buffer.from(value).toString('base64'),idempotencyKey:stream+sequence});
+  const read=(stream,offset=0,limit=1024)=>Buffer.from(f.store.readRunLog(id,{executionLogId:1,stream,offset,limit}).bytes,'base64').toString();
+  const receipt=await append('stdout',0,0,'abc');
+  await append('stdout',1,3,'def');
+  assert.equal(read('output'),'abcdef');
+  assert.equal(f.store.rows('SELECT count(*) n FROM log_chunks')[0].n,2);
+  await f.reopen();
+  assert.deepEqual(await append('stdout',0,0,'abc'),receipt);
+  assert.deepEqual(f.store.readRunLogHead(id,1,'output'),{nextSequence:2,totalBytes:6});
+  await append('stderr',0,0,'!!');
+  await append('stdout',2,6,'xyz');
+  assert.equal(read('output'),'abcdef!!xyz');
+  assert.equal(read('output',4,5),'ef!!x');
+  assert.equal(read('stdout'),'abcdefxyz');
+  assert.equal(read('stderr'),'!!');
+  assert.deepEqual(f.store.readRunLogHead(id,1,'output'),{nextSequence:4,totalBytes:11});
+});
+
+test('short retained PTY frames compress even after the previous cold pass',async t=>{
+  const f=await fixture(t),bytes=Buffer.from('\x1b[?25l\x1b[0m'.repeat(25));
+  await f.store.appendRunLog(f.run.projectId,{...f.input,bytes:bytes.toString('base64')});
+  const id=f.store.rows("SELECT content_id FROM log_chunks WHERE stream='stdout'")[0].content_id;
+  f.store.db.run("UPDATE contents SET encoding='binary',data=?,stored_byte_length=? WHERE id=?",[bytes,bytes.length,id]);
+  f.store.db.run('UPDATE content_lifecycle_progress SET content_cursor=(SELECT MAX(rowid) FROM contents)');
+  for(let i=0;i<50;i++){
+    const batch=f.store.prepareStorageColdBatch(64);
+    if(!batch.pending)break;
+    f.store.commitStorageColdBatch(batch);
+  }
+  assert.ok(f.store.rows('SELECT stored_byte_length n FROM contents WHERE id=?',[id])[0].n<100);
+  assert.deepEqual(f.store.content(id),bytes);
+});
+
+test('GC batches duplicate inline receipts and rechecks references inside the commit',async t=>{
+  const f=await fixture(t),s=f.store,ids=[],receipts=[];
+  s.beginContentPreparationRecovery();
+  for(let i=0;i<10;i++){
+    const result=await s.appendRunLog(f.run.projectId,{...f.input,sequence:i,offset:i,bytes:'YQ==',idempotencyKey:'gc-'+i});
+    receipts.push(result);
+    ids.push(s.putContent(s.rows('SELECT result_inline_json FROM requests WHERE id=?',[result.requestId])[0].result_inline_json,'application/json'));
+  }
+  s.queueStorageCleanupContents(ids);
+  for(let i=0;i<100;i++){const batch=s.prepareStorageReferenceBatch(128);if(!batch.pending)break;s.commitStorageReferenceBatch(batch);}
+  s.activateStorageContentLifecycle();
+  let peak=0,protectedId;
+  for(let i=0;i<120;i++){
+    const batch=s.prepareStorageGcBatch(64);
+    if(!batch.pending)break;
+    if(!protectedId && batch.candidates?.filter(x=>ids.includes(x.id)).length>=3){
+      protectedId=batch.candidates.find(x=>ids.includes(x.id)).id;
+      s.db.run("INSERT INTO log_chunks VALUES(?, 'retained', 0, ?, 1, 0)",[f.run.runId,protectedId]);
+    }
+    peak=Math.max(peak,s.commitStorageGcBatch(batch).deletedContents);
+  }
+  assert.ok(peak>1,'max receipts per commit '+peak);
+  assert.deepEqual(ids.filter(id=>s.rows('SELECT 1 FROM contents WHERE id=?',[id]).length),[protectedId]);
+  assert.deepEqual(await s.appendRunLog(f.run.projectId,{...f.input,bytes:'YQ==',idempotencyKey:'gc-0'}),receipts[0]);
+});
+
+test('retire only expired technical detail, retaining conflict evidence, active work and exact mixed replay',async t=>{
+  const f=await fixture(t), s=f.store, id=f.run.projectId,day=86400000;
+  const jobs=[];
+  for(const [status,age] of [['completed_with_conflicts',31],['running',45],['completed',2],['completed',40]]){
+    const job=s.enqueueMemoryMigration({sourceRoot:f.project+age},'old-job-'+age);
+    s.updateMigrationJob(job.jobId,status,{retainedFiles:['a','b'],conflicts:[{source:'a',error:'changed'}],imported:7});
+    s.db.run('UPDATE migration_jobs SET updated_at=? WHERE id=?',[Date.now()-age*day,job.jobId]);
+    jobs.push(job.jobId);
+  }
+  const append=(stream,sequence,value)=>s.appendRunLog(id,{...f.input,stream,sequence,offset:sequence,bytes:Buffer.from(value).toString('base64'),idempotencyKey:stream+sequence});
+  await append('stdout',0,'a');await append('stdout',1,'b');await append('stderr',0,'!');await append('stdout',2,'c');
+  const count=()=>s.rows("SELECT count(*) n FROM log_chunks WHERE stream='output'")[0].n;
+  const signature=s.checkpointLogSignature(f.run.runId,'output',3);
+  s.db.run("UPDATE runs SET status='Processed',finished_at=? WHERE id=?",[Date.now()-8*day,f.run.runId]);
+  s.db.run('UPDATE log_chunks SET recorded_at=?',[Date.now()-8*day]);
+  s.db.run('UPDATE run_control SET recovery_needed=0,delivery_pending=0,process_pid=NULL,child_pid=NULL');
+  for(let i=0;i<100;i++){
+    const batch=s.prepareStorageColdBatch(32);
+    if(!batch.pending)break;
+    s.commitStorageColdBatch(batch);
+  }
+  assert.equal(count(),2);
+  const select=s.rows.bind(s),plans=[];
+  s.rows=(sql,args)=>{
+    if(sql.includes('l.byte_offset') && sql.includes('ORDER BY l.sequence'))plans.push(select('EXPLAIN QUERY PLAN '+sql,args).map(row=>row.detail).join(' '));
+    return select(sql,args);
+  };
+  assert.equal(s.checkpointLogSignature(f.run.runId,'output',3),signature);
+  assert.ok(plans.length);
+  for(const plan of plans)assert.doesNotMatch(plan,/TEMP B-TREE/);
+  assert.equal(Buffer.from(s.readRunLog(id,{executionLogId:1,stream:'output'}).bytes,'base64').toString(),'ab!c');
+  const progress=jobs.map(j=>s.readMigrationJob(j).progress);
+  assert.deepEqual(progress[0],{retainedFileCount:2,conflicts:[{source:'a',error:'changed'}],imported:7});
+  assert.deepEqual(progress[1].retainedFiles,['a','b']);
+  assert.deepEqual(progress[2].retainedFiles,['a','b']);
+  assert.equal(progress[3].retainedFileCount,2);
+  assert.equal(s.migrationJobSummaries().find(j=>j.jobId===jobs[0]).progress.retainedFileCount,2);
+  assert.deepEqual(s.rows('PRAGMA foreign_key_check'),[]);
+});
+
+test('a resumed run and a retried migration veto expiry even after preparation',async t=>{
+  const f=await fixture(t),s=f.store;
+  const old=Date.now()-40*86400000;
+  const job=s.enqueueMemoryMigration({sourceRoot:f.project},'retry-expiry');
+  s.updateMigrationJob(job.jobId,'completed',{retainedFiles:['before']});
+  s.db.run('UPDATE migration_jobs SET updated_at=? WHERE id=?',[old,job.jobId]);
+  await s.appendRunLog(f.run.projectId,f.input);
+  s.db.run("UPDATE runs SET status='Processed',finished_at=? WHERE id=?",[old,f.run.runId]);
+  s.db.run('UPDATE log_chunks SET recorded_at=?',[old]);
+  s.db.run('UPDATE run_control SET recovery_needed=0,delivery_pending=0,process_pid=NULL,child_pid=NULL');
+  s.db.run("UPDATE project_journal_entries SET status='Completed',output='完整结果'");
+  const plan=s.prepareStorageColdBatch(8);
+  assert.ok(plan.retention.expire && plan.retention.migration);
+  s.db.run('UPDATE run_control SET recovery_needed=1');
+  s.updateMigrationJob(job.jobId,'running',{retainedFiles:['current']});
+  s.commitStorageColdBatch(plan);
+  assert.equal(s.rows("SELECT count(*) n FROM log_chunks WHERE stream='output'")[0].n,1);
+  assert.deepEqual(s.readMigrationJob(job.jobId).progress.retainedFiles,['current']);
+});
+
+test('tail reconnect uses an ordered seek on the shared prefix, without sorting older frames',async t=>{
+  const f=await fixture(t),s=f.store,id=f.run.projectId;
+  await s.appendRunLog(id,{...f.input,compactOutput:true,bytes:'YQ=='});
+  const content=s.rows("SELECT content_id FROM log_chunks WHERE stream='stdout'")[0].content_id;
+  s.db.run(`WITH RECURSIVE n(i) AS(VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+    INSERT INTO log_chunks SELECT ?, 'stdout', i, ?, 1, i FROM n`,[f.run.runId,content]);
+  const rows=s.rows.bind(s),plans=[];
+  s.rows=(sql,args)=>{
+    if(/byte_offset\s*<=\s*\?/.test(sql))plans.push(rows('EXPLAIN QUERY PLAN '+sql,args).map(r=>r.detail).join(' '));
+    return rows(sql,args);
+  };
+  const tail=s.readRunLog(id,{executionLogId:1,stream:'output',offset:9998,limit:3});
+  assert.equal(tail.bytes,'YWFh');
+  assert.equal(tail.totalBytes,10001);
+  assert.ok(plans.length);
+  for(const plan of plans){assert.match(plan,/log_chunks_order/);assert.doesNotMatch(plan,/TEMP B-TREE/);}
+});
+
+test('project export and restore preserve compact output bytes as well as log receipts',async t=>{
+  const f=await fixture(t),source=path.join(f.base,'compact-archive.json');
+  const input={...f.input,compactOutput:true};
+  const first=await f.store.appendRunLog(f.run.projectId,input);
+  await f.store.appendRunLog(f.run.projectId,{...input,stream:'stderr',bytes:'IQ==',idempotencyKey:'err'});
+  await f.store.exportProject({root:f.project,destination:source,idempotencyKey:'export-prefix'});
+  const target=new UnifiedDataStore(path.join(f.base,'restored'));
+  try{
+    await target.importProject({source,root:path.join(f.base,'imported'),idempotencyKey:'restore-prefix'});
+    const run=target.rows('SELECT project_id,execution_log_id FROM run_control')[0];
+    const read=stream=>Buffer.from(target.readRunLog(run.project_id,{executionLogId:run.execution_log_id,stream}).bytes,'base64').toString();
+    assert.equal(read('stdout'),'原文🌿\n');
+    assert.equal(read('output'),'原文🌿\n!');
+    assert.deepEqual(JSON.parse(target.rows("SELECT result_inline_json FROM requests WHERE idempotency_key='log-0'")[0].result_inline_json),first);
+    assert.deepEqual(target.rows('PRAGMA foreign_key_check'),[]);
+  } finally { target.close(); }
+});
+
+test('session-close allows old mirrors with dead PID markers to retire without creating GC work',async t=>{
+  const f=await fixture(t),s=f.store,{run}=f;
+  const base={executionLogId:1,generation:run.generation,proof:run.proof};
+  await s.appendRunLog(run.projectId,f.input);
+  const completed=await s.checkpointRun(run.projectId,{...base,action:'complete',outcome:'partial',summary:'已保存',expectedRevision:run.revision,expectedTurnId:run.turnId,idempotencyKey:'end'});
+  await s.checkpointRun(run.projectId,{...base,action:'session-close',exitCode:0,expectedRevision:completed.revision,expectedTurnId:completed.turnId,idempotencyKey:'closed'});
+  const old=Date.now()-8*86400000;
+  s.db.run('UPDATE runs SET finished_at=?',[old]);
+  s.db.run("UPDATE run_control SET process_pid=2147483646,process_birth='proc:101',child_pid=2147483645,child_birth='proc:102'");
+  s.db.run('UPDATE log_chunks SET recorded_at=?',[old]);
+  s.beginContentPreparationRecovery();
+  s.activateStorageContentLifecycle();
+  const body=s.rows("SELECT content_id FROM log_chunks WHERE stream='stdout'")[0].content_id;
+  const pending=()=>s.rows("SELECT 1 FROM content_lifecycle_gc_pending WHERE content_id=?",[body]).length;
+  assert.equal(pending(),0);
+  const batch=s.prepareStorageColdBatch(8);
+  s.commitStorageColdBatch(batch);
+  assert.equal(s.rows("SELECT 1 FROM log_chunks WHERE stream='output'").length,0);
+  assert.equal(pending(),0);
+  assert.equal(s.readRunLog(run.projectId,{executionLogId:1,stream:'output'}).bytes,f.input.bytes);
+});
+
+test('removing the mirror at the physical tail leaves no GC debt and permits rowid reuse',async t=>{
+  const f=await fixture(t),s=f.store,old=Date.now()-8*86400000;
+  const id=s.putContent(Buffer.alloc(2000,65),'application/octet-stream','binary');
+  await s.appendRunLog(f.run.projectId,f.input);
+  const body=s.rows("SELECT content_id FROM log_chunks WHERE stream='stdout'")[0].content_id;
+  s.db.run("UPDATE runs SET status='Processed',finished_at=?",[old]);
+  s.db.run('UPDATE run_control SET recovery_needed=0,delivery_pending=0,process_pid=NULL,child_pid=NULL');
+  s.db.run('UPDATE log_chunks SET recorded_at=?',[old]);
+  s.db.run('UPDATE content_lifecycle_progress SET content_cursor=(SELECT MAX(rowid) FROM contents)');
+  s.beginContentPreparationRecovery();s.activateStorageContentLifecycle();
+  const drain=()=>{
+    for(let i=0;i<50;i++){
+      const batch=s.prepareStorageColdBatch(64);
+      if(!batch.pending)return;
+      s.commitStorageColdBatch(batch);
+    }
+    assert.fail('retention did not settle');
+  };
+  drain();
+  assert.equal(s.rows("SELECT 1 FROM log_chunks WHERE stream='output'").length,0);
+  const queued=s.rows('SELECT 1 FROM content_lifecycle_gc_pending WHERE content_id=?',[body]).length;
+  s.db.run("INSERT INTO log_chunks VALUES(?, 'late', 0, ?, 1, 0)",[f.run.runId,id]);
+  drain();
+  assert.deepEqual([queued,s.rows('SELECT encoding FROM contents WHERE id=?',[id])[0].encoding],[0,'gzip:binary']);
+  s.db.run("DELETE FROM log_chunks WHERE stream='stdout'");
+  assert.equal(s.rows('SELECT 1 FROM content_lifecycle_gc_pending WHERE content_id=?',[body]).length,1);
+});
+
+for(const status of ['Processed','Failed','Stopped','Session Closed'])test('terminal replay expires after 30 days with durable results and resume offsets: '+status,async t=>{
+  const f=await fixture(t),s=f.store,id=f.run.projectId;
+  const {RunLifecycleClient,runStatusReference}=require('../out/runLifecycleClient.js');
+  const ops=f.ops;
+  const client=new RunLifecycleClient((operation,input)=>ops({operation,input}));
+  const ref=runStatusReference(f.project,1);
+  const input={...f.input,compactOutput:true,bytes:Buffer.from('raw PTY').toString('base64')};
+  const receipt=await s.appendRunLog(id,input);
+  await s.appendRunLog(id,{...input,stream:'stderr',bytes:'IQ==',idempotencyKey:'warning'});
+  await s.appendRunLog(id,{...input,stream:'native:codex',bytes:'e30=',idempotencyKey:'native'});
+  const old=Date.now()-31*86400000;
+  s.db.run('UPDATE runs SET status=?,finished_at=?',[status,old]);
+  s.db.run('UPDATE run_control SET recovery_needed=0,delivery_pending=0,process_pid=NULL,child_pid=NULL');
+  s.db.run('UPDATE log_chunks SET recorded_at=?',[old]);
+  s.db.run("UPDATE project_journal_entries SET status='Completed',output='任务成果'");
+  const snap=await client.readStatus(ref);
+  const before=s.readRunLogHead(id,1,'output');
+  assert.equal(before.totalBytes,8);
+  for(let n=0;n<32;n++){
+    const page=s.prepareStorageColdBatch(1);
+    if(!page.pending)break;
+    s.commitStorageColdBatch(page);
+    if(n===0)assert.equal(s.readRunLog(id,{executionLogId:1,stream:'output'}).bytes,'');
+  }
+  assert.equal(s.rows("SELECT 1 FROM log_chunks WHERE stream IN ('output','stdout','stderr')").length,0);
+  assert.equal(s.readRunLog(id,{executionLogId:1,stream:'native:codex'}).bytes,'e30=');
+  assert.equal((await client.readLog(ref,'output',snap)).toString(),'任务成果');
+  assert.equal((await client.readLogTail(ref,'output',6,snap)).toString(),'成果');
+  assert.equal((await client.readLog(ref,'stderr',snap)).length,0);
+  assert.deepEqual(await s.appendRunLog(id,input),receipt);
+  const next={...input,sequence:1,offset:7,bytes:'Wg==',idempotencyKey:'continue'};
+  await s.appendRunLog(id,next);
+  assert.equal(s.readRunLog(id,{executionLogId:1,stream:'output',offset:8}).bytes,'Wg==');
+  assert.equal(s.readRunLogHead(id,1,'output').totalBytes,9);
+  assert.equal((await client.readLog(ref,'output')).toString(),'Z');
+  assert.deepEqual(await client.readLogTailInfo(ref,'output',100),{bytes:Buffer.from('Z'),totalBytes:9});
+  if(status==='Processed'){
+    const source=path.join(f.base,'expired.json');
+    await s.exportProject({root:f.project,destination:source,idempotencyKey:'expired-export'});
+    const target=new UnifiedDataStore(path.join(f.base,'expired-restore'));
+    try{
+      await target.importProject({source,root:path.join(f.base,'imported'),idempotencyKey:'expired-import'});
+      const run=target.rows('SELECT project_id,execution_log_id FROM run_control')[0];
+      assert.equal(target.readRunLogHead(run.project_id,run.execution_log_id,'output').retainedFrom,8);
+      assert.equal(target.readRunLog(run.project_id,{executionLogId:run.execution_log_id,stream:'output',offset:8}).bytes,'Wg==');
+    } finally { target.close(); }
+  }
+  assert.deepEqual(s.rows('PRAGMA foreign_key_check'),[]);
+});
+
+test('terminal expiry requires an independent result and a full 30 days since completion',async t=>{
+  const f=await fixture(t),s=f.store,old=Date.now()-31*86400000;
+  await s.appendRunLog(f.run.projectId,f.input);
+  s.db.run("UPDATE runs SET status='Processed',finished_at=?",[old]);
+  s.db.run('UPDATE log_chunks SET recorded_at=?',[old]);
+  s.db.run('UPDATE run_control SET recovery_needed=0,delivery_pending=0,process_pid=NULL,child_pid=NULL');
+  assert.equal(s.prepareStorageColdBatch(64).retention.expire,undefined);
+  s.db.run("UPDATE project_journal_entries SET status='Completed',output='任务结果'");
+  s.db.run('UPDATE runs SET finished_at=?',[Date.now()-29*86400000]);
+  await f.reopen();
+  assert.equal(f.store.prepareStorageColdBatch(64).retention.expire,undefined);
+});
+
+test('expired terminal bodies reclaim in batches without retiring a reused result',async t=>{
+  const f=await fixture(t),s=f.store,old=Date.now()-32*86400000;
+  s.beginContentPreparationRecovery();
+  for(let i=0;i<12;i++){
+    await s.appendRunLog(f.run.projectId,{...f.input,compactOutput:true,sequence:i,offset:i,bytes:Buffer.from([65+i]).toString('base64'),idempotencyKey:'raw-'+i});
+  }
+  const ids=s.rows("SELECT content_id FROM log_chunks WHERE stream='stdout'").map(r=>r.content_id);
+  s.db.run("UPDATE runs SET status='Processed',finished_at=?",[old]);
+  s.db.run("UPDATE project_journal_entries SET status='Completed',output='已保存结果'");
+  s.db.run('UPDATE log_chunks SET recorded_at=?',[old]);
+  s.db.run('UPDATE run_control SET recovery_needed=0,delivery_pending=0,process_pid=NULL,child_pid=NULL');
+  for(let i=0;i<100;i++){const batch=s.prepareStorageReferenceBatch(128);if(!batch.pending)break;s.commitStorageReferenceBatch(batch);}
+  s.activateStorageContentLifecycle();
+  for(let i=0;i<32;i++){
+    const batch=s.prepareStorageColdBatch(64);
+    if(!batch.pending)break;
+    s.commitStorageColdBatch(batch);
+  }
+  assert.equal(s.rows("SELECT count(*) n FROM log_chunks WHERE stream='stdout'")[0].n,0);
+  let peak=0,protectedId;
+  for(let i=0;i<180;i++){
+    const batch=s.prepareStorageGcBatch(64);
+    if(!batch.pending)break;
+    if(!protectedId && batch.candidates?.filter(x=>ids.includes(x.id)).length>=3){
+      protectedId=batch.candidates.find(x=>ids.includes(x.id)).id;
+      s.db.run("INSERT INTO log_chunks VALUES(?, 'retained', 0, ?, 1, 0)",[f.run.runId,protectedId]);
+    }
+    peak=Math.max(peak,s.commitStorageGcBatch(batch).deletedContents);
+  }
+  assert.ok(peak>1,'max bodies per commit '+peak);
+  assert.deepEqual(ids.filter(id=>s.rows('SELECT 1 FROM contents WHERE id=?',[id]).length),[protectedId]);
+  assert.deepEqual(s.rows('PRAGMA foreign_key_check'),[]);
 });

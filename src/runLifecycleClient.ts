@@ -287,7 +287,7 @@ export class RunLifecycleClient {
     return this.status(reference, state);
   }
 
-  public async readJournal(reference: string, status: StatusSnapshot): Promise<{ turnId: string; executionLogId: number; entry: { agentCli: string; command: string; output: string; status: string } }> {
+  public async readJournal(reference: string, status?: StatusSnapshot): Promise<{ turnId: string; executionLogId: number; entry: { agentCli: string; command: string; output: string; status: string } }> {
     const state = await this.selectedState(reference, status);
     return this.operation('read_run_turn_journal', { projectId: state.projectId, executionLogId: parseRunStatusReference(reference).executionLogId, turnId: state.turnId }) as any;
   }
@@ -404,6 +404,11 @@ export class RunLifecycleClient {
     return this.status(reference, state);
   }
 
+  private async expiredLog(reference: string, stream: string, status?: StatusSnapshot): Promise<Buffer> {
+    if (stream === 'stderr') return Buffer.alloc(0);
+    return Buffer.from((await this.readJournal(reference,status)).entry.output);
+  }
+
   public async readLog(reference: string, stream: string, status?: StatusSnapshot): Promise<Buffer> {
     const identity = parseRunStatusReference(reference);
     const state = await this.selectedState(reference, status);
@@ -419,13 +424,17 @@ export class RunLifecycleClient {
       return Buffer.from(reply.bytes, 'base64');
     }
     const scope = { projectId: state.projectId, executionLogId: identity.executionLogId, stream };
-    const head = await this.operation('read_run_log_head', scope) as { totalBytes: number };
+    const head = await this.operation('read_run_log_head', scope) as { totalBytes: number; retainedFrom?: number };
     const start = status ? Number((state.status.turnLogStartOffsets as Record<string, unknown> | undefined)?.[stream] || 0) : 0;
     const end = status ? Number((state.status.turnLogEndOffsets as Record<string, unknown> | undefined)?.[stream] ?? head.totalBytes) : head.totalBytes;
     if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end > head.totalBytes) throw new Error('run_log_snapshot_invalid');
-    const buffers: Buffer[] = []; let offset = start;
+    if (head.retainedFrom !== undefined && end <= head.retainedFrom) {
+      return this.expiredLog(reference,stream,status);
+    }
+    const buffers: Buffer[] = []; let offset = Math.max(start,head.retainedFrom ?? 0);
     while (offset < end) {
-      const page = await this.operation('read_run_log', { ...scope, offset, limit: Math.min(65536, end - offset) }) as { bytes: string };
+      const page = await this.operation('read_run_log', { ...scope, offset, limit: Math.min(65536, end - offset) }) as { bytes: string; retainedFrom?: number };
+      if (page.retainedFrom !== undefined && page.retainedFrom > offset) return this.readLog(reference,stream,status);
       const bytes = Buffer.from(page.bytes, 'base64');
       if (!bytes.length || bytes.length > end - offset) throw new Error('run_log_read_incomplete');
       buffers.push(bytes); offset += bytes.length;
@@ -449,19 +458,25 @@ export class RunLifecycleClient {
       return { bytes, totalBytes: reply.totalBytes };
     }
     const scope = { projectId: state.projectId, executionLogId: identity.executionLogId, stream };
-    const head = await this.operation('read_run_log_head', scope) as { totalBytes: number };
+    const head = await this.operation('read_run_log_head', scope) as { totalBytes: number; retainedFrom?: number };
     const turnStart = status ? Number((state.status.turnLogStartOffsets as Record<string, unknown> | undefined)?.[stream] || 0) : 0;
     const end = status ? Number((state.status.turnLogEndOffsets as Record<string, unknown> | undefined)?.[stream] ?? head.totalBytes) : head.totalBytes;
     if (!Number.isInteger(turnStart) || !Number.isInteger(end) || turnStart < 0 || end < turnStart || end > head.totalBytes) throw new Error('run_log_snapshot_invalid');
-    const start = Math.max(turnStart, end - maxBytes);
+    if (head.retainedFrom !== undefined && end <= head.retainedFrom) {
+      const result = await this.expiredLog(reference,stream,status);
+      return {bytes:result.subarray(-maxBytes),totalBytes:status ? result.length : end};
+    }
+    const retainedStart = Math.max(turnStart,head.retainedFrom ?? 0);
+    const start = Math.max(retainedStart, end - maxBytes);
     const buffers: Buffer[] = []; let offset = start;
     while (offset < end) {
-      const page = await this.operation('read_run_log', { ...scope, offset, limit: Math.min(65536, end - offset) }) as { bytes: string };
+      const page = await this.operation('read_run_log', { ...scope, offset, limit: Math.min(65536, end - offset) }) as { bytes: string; retainedFrom?: number };
+      if (page.retainedFrom !== undefined && page.retainedFrom > offset) return this.readLogTailInfo(reference,stream,maxBytes,status);
       const bytes = Buffer.from(page.bytes, 'base64');
       if (!bytes.length || bytes.length > end - offset) throw new Error('run_log_read_incomplete');
       buffers.push(bytes); offset += bytes.length;
     }
-    return { bytes: Buffer.concat(buffers), totalBytes: end - turnStart };
+    return { bytes: Buffer.concat(buffers), totalBytes: status ? end - retainedStart : end };
   }
 
   public async readLogTail(reference: string, stream: string, maxBytes: number, status?: StatusSnapshot): Promise<Buffer> {

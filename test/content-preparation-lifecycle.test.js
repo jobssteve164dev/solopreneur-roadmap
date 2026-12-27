@@ -194,6 +194,7 @@ for(const producer of ['log','document']) test(`prepared run ${producer} publica
     ?{executionLogId:1,generation:run.generation,stream:'stdout',sequence:0,offset:0,bytes:original.toString('base64'),idempotencyKey:'legacy-log'}
     :{executionLogId:1,generation:run.generation,purpose:'source',bytes:original.toString('base64'),mimeType:'application/json',expectedRevision:0,idempotencyKey:'legacy-document'};
   const accepted=producer==='log'?require('./fixtures/native-run-log-oracles.cjs').appendRunLogNative(store,project.projectId,initial):store.writeRunDocumentContent(project.projectId,initial);
+  if(producer==='log')assert.deepEqual(store.rows("SELECT sequence,byte_offset FROM log_chunks WHERE run_id=? AND stream='output'",[run.runId]).map(row=>[row.sequence,row.byte_offset]),[[0,0]]);
   for(let i=0;i<2000;i++){const plan=store.prepareStorageReferenceBatch(128);store.commitStorageReferenceBatch(plan);if(!plan.pending)break;}
   store.beginContentPreparationRecovery();store.activateStorageContentLifecycle({strictPublication:true});await attachRealMaintenance(store,t);
   const publish=input=>producer==='log'?store.publishRunLog(project.projectId,input):store.publishRunDocument(project.projectId,input);

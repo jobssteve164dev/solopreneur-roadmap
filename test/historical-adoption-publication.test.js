@@ -436,3 +436,39 @@ test('public older output observation yields between pages of real formal log ch
   }
   f.retired();
 });
+
+test('historical output can still be extended with verified evidence after terminal expiry',async t=>{
+ const f=await appendedFixture(t),s=f.store,old=Date.now()-32*86400000;
+ s.db.run("UPDATE runs SET status='Processed',started_at=?,finished_at=NULL",[old]);
+ s.db.run('UPDATE objects SET updated_at=? WHERE id=?',[old,f.initial.state.runId]);
+ s.db.run('UPDATE log_chunks SET recorded_at=?',[old]);
+ s.db.run("UPDATE run_control SET recovery_needed=0,delivery_pending=0,process_pid=NULL,child_pid=NULL");
+ s.db.run("UPDATE project_journal_entries SET status='Completed',output='已完成的结果'");
+ s.db.run("UPDATE run_consumer_sources SET state='committed'");
+ const page=s.prepareStorageColdBatch(64);
+ assert.equal(page.retention.expire,f.initial.state.runId);
+ s.commitStorageColdBatch(page);
+ assert.equal(s.readRunLogHead(f.projectId,71,'output').retainedFrom,f.old.length);
+ const result=await f.adopt(f.source,f.input);
+ assert.equal(result.state.revision,2);
+ assert.equal(s.readRunLogHead(f.projectId,71,'output').totalBytes,f.output.length);
+ assert.equal(s.readRunLog(f.projectId,{executionLogId:71,stream:'output',offset:f.old.length,limit:32}).bytes,f.output.subarray(f.old.length,f.old.length+32).toString('base64'));
+ f.retired();
+});
+
+test('expired multi-block journal still verifies a later projection against the original source',async t=>{
+  const f=await olderOutputFixture(t),s=f.store,runId=f.initial.state.runId,old=Date.now()-32*86400000;
+  const mid=Math.floor(f.old.length/2);
+  const ids=[f.old.subarray(0,mid),f.old.subarray(mid)].map(bytes=>s.putContent(bytes,'application/octet-stream'));
+  s.db.run("UPDATE log_chunks SET content_id=?,recorded_at=? WHERE run_id=? AND stream='output'",[ids[0],old,runId]);
+  s.db.run("INSERT INTO log_chunks VALUES(?,'output',1,?,?,?)",[runId,ids[1],old,mid]);
+  s.db.run("UPDATE runs SET status='Processed',finished_at=?",[old]);
+  s.db.run("UPDATE run_control SET recovery_needed=0,delivery_pending=0,process_pid=NULL,child_pid=NULL");
+  s.db.run("UPDATE project_journal_entries SET status='Completed',output='归档结果'");
+  s.db.run("UPDATE run_consumer_sources SET state='committed'");
+  const plan=s.prepareStorageColdBatch(64);
+  assert.equal(plan.retention.expire,runId);
+  s.commitStorageColdBatch(plan);
+  assert.equal((await f.adopt(f.source,f.input)).unchanged,true);
+  f.retired();
+});

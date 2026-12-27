@@ -81,6 +81,7 @@ export interface RunOutputFinalizationInput {
 }
 
 export interface RunLogInput {
+  compactOutput?: boolean;
   executionLogId: number;
   generation: number;
   stream: string;
