@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.0.664 - 2026-12-27
+
+### Changed
+- Bound terminal replay to 30 days and retire redundant storage without losing results or resume offsets (898eb38)
+
+### Release Checks
+- Built from repository commits and packaged by the release workflow.
+- Marketplace and Open VSX publishing are handled by CI; Open VSX visibility may lag after publish succeeds.
+
 ## 0.0.663 - 2026-12-26
 
 ### Changed
