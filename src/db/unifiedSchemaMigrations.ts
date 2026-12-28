@@ -1,3 +1,6 @@
+import { storageArchivesSql } from './storageArchives.js';
+import { storageBlocksSql } from './storageBlocks.js';
+import { storagePackingSql } from './storagePacking.js';
 /** Published migration SQL is immutable; new versions append rather than rewrite V1. */
 import { entityDefinitions } from './unifiedSchema';
 import { sharedOutputReleaseSql, contentLifecycleGcSchemaSql, contentLifecycleGcRootTriggers, contentLifecycleGcRoots } from './contentLifecycleGcSchema.js';
@@ -1343,4 +1346,4 @@ CREATE TABLE run_terminal_retention(
  source_hash TEXT,
  PRIMARY KEY(run_id,stream));
 CREATE INDEX terminal_purge_pending ON run_terminal_retention(run_id,stream) WHERE pending=1;
-` }];
+` }, { version: 85, sql: storagePackingSql + storageBlocksSql + storageArchivesSql }];

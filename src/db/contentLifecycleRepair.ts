@@ -23,7 +23,7 @@ export interface StorageRepairBatch {
   ordinals?: number[];
 }
 export function contentEncodingBase(encoding: string): string {
-  const base = encoding.replace(/^(?:chunked|gzip):/, '');
+  const base = encoding.replace(/^(?:chunked|gzip|delta):/, '');
   return base.startsWith('repair:') ? base.slice(base.indexOf(':', 7) + 1) : base;
 }
 export function candidateRepairRange(encoding: string): { first: number; count: number } | undefined {
@@ -103,7 +103,7 @@ export class ContentLifecycleRepair {
       if (preparedChunkCount) throw new Error('prepared_content_invalid');
       const bytes = prepared.encoding.startsWith('gzip:') ? gunzipSync(prepared.data, { maxOutputLength: prepared.byteLength }) : Buffer.from(prepared.data);
       if (bytes.length !== prepared.byteLength || createHash('sha256').update(bytes).digest('hex') !== prepared.sha256) throw new Error('prepared_content_invalid');
-      let encoding = /^(?:staging|chunked):/.test(sourceEncoding) ? base : sourceEncoding;
+      let encoding = /^(?:staging|chunked|delta):/.test(sourceEncoding) ? base : sourceEncoding;
       if (this.store.rows('SELECT 1 FROM contents WHERE sha256=? AND mime_type=? AND encoding=? AND id<>?', [prepared.sha256, prepared.mimeType, encoding, id])[0]) encoding = `repair:${token}:${base}`;
       const data = encoding.startsWith('gzip:') ? gzipSync(bytes, { level: 1 }) : bytes;
       this.store.transaction(() => {
@@ -138,7 +138,7 @@ export class ContentLifecycleRepair {
           if(preparedChunkCount && 'sourceContentId' in prepared){
             const source=this.store.rows('SELECT sha256,mime_type,byte_length FROM contents WHERE id=?',[prepared.sourceContentId])[0];
             if(!source || source.sha256!==prepared.sha256 || source.mime_type!==prepared.mimeType || Number(source.byte_length)!==prepared.byteLength)throw new Error('prepared_content_collision');
-            block=this.store.rows('SELECT ordinal,data FROM content_chunks WHERE content_id=? AND ordinal>=? ORDER BY ordinal LIMIT 16',[prepared.sourceContentId,offset]).map(row=>({ordinal:Number(row.ordinal),data:row.data as Uint8Array}));
+            block=this.store.rows('SELECT ordinal,data FROM content_lifecycle_chunk_bytes WHERE content_id=? AND ordinal>=? ORDER BY ordinal LIMIT 16',[prepared.sourceContentId,offset]).map(row=>({ordinal:Number(row.ordinal),data:row.data as Uint8Array}));
           }else block=preparedChunkCount && 'chunks' in prepared?prepared.chunks.slice(offset,offset+16):[{ordinal:0,data:prepared.data}];
           if(block.length!==Math.min(16,chunkCount-offset))throw new Error('prepared_content_invalid');
           let blockBytes = 0;

@@ -768,7 +768,10 @@ for(const status of ['Processed','Failed','Stopped','Session Closed'])test('term
   assert.equal((await client.readLog(ref,'output',snap)).toString(),'任务成果');
   assert.equal((await client.readLogTail(ref,'output',6,snap)).toString(),'成果');
   assert.equal((await client.readLog(ref,'stderr',snap)).length,0);
+  assert.equal(s.rows("SELECT COUNT(*) n FROM terminal_receipts WHERE run_id=?",[f.run.runId])[0].n,2);
+  assert.equal(s.rows("SELECT 1 FROM requests WHERE id=?",[receipt.requestId]).length,0);
   assert.deepEqual(await s.appendRunLog(id,input),receipt);
+  await assert.rejects(s.appendRunLog(id,{...input,bytes:'WA=='}),/idempotency_conflict/);
   const next={...input,sequence:1,offset:7,bytes:'Wg==',idempotencyKey:'continue'};
   await s.appendRunLog(id,next);
   assert.equal(s.readRunLog(id,{executionLogId:1,stream:'output',offset:8}).bytes,'Wg==');
@@ -783,6 +786,8 @@ for(const status of ['Processed','Failed','Stopped','Session Closed'])test('term
       await target.importProject({source,root:path.join(f.base,'imported'),idempotencyKey:'expired-import'});
       const run=target.rows('SELECT project_id,execution_log_id FROM run_control')[0];
       assert.equal(target.readRunLogHead(run.project_id,run.execution_log_id,'output').retainedFrom,8);
+      assert.equal(target.rows('SELECT COUNT(*) n FROM terminal_receipts')[0].n,2);
+      assert.deepEqual(target.rows('PRAGMA foreign_key_check'),[]);
       assert.equal(target.readRunLog(run.project_id,{executionLogId:run.execution_log_id,stream:'output',offset:8}).bytes,'Wg==');
     } finally { target.close(); }
   }
@@ -834,4 +839,167 @@ test('expired terminal bodies reclaim in batches without retiring a reused resul
   assert.ok(peak>1,'max bodies per commit '+peak);
   assert.deepEqual(ids.filter(id=>s.rows('SELECT 1 FROM contents WHERE id=?',[id]).length),[protectedId]);
   assert.deepEqual(s.rows('PRAGMA foreign_key_check'),[]);
+});
+
+function drainPacking(store) {
+  for(let i=0;i<200;i++) {
+    const batch=store.prepareStorageColdBatch(64);
+    if(batch.pending)store.commitStorageColdBatch(batch);
+    else if(!batch.retention?.more)return;
+  }
+  assert.fail('storage did not settle');
+}
+
+test('shared blocks survive reopen, portable export, edits and release of the last reference',async t=>{
+  const f=await fixture(t);
+  const block=crypto.randomBytes(65536);
+  const a=Buffer.concat([block,Buffer.from('first')]),b=Buffer.concat([block,Buffer.from('second')]);
+  const save=(store,bytes,key)=>store.writeRunArtifact(f.run.projectId,{executionLogId:1,relativePath:'step/'+key,
+    bytes,hash:crypto.createHash('sha256').update(bytes).digest('hex')});
+  save(f.store,a,'changes.txt');save(f.store,b,'prompt.txt');
+  drainPacking(f.store);
+  await f.reopen();
+  const s=f.store;
+  const hash=crypto.createHash('sha256').update(block).digest('hex');
+  assert.equal(s.rows('SELECT refs FROM content_lifecycle_pool WHERE hash=?',[hash])[0].refs,2);
+  const items=s.rows("SELECT content_id FROM project_run_artifacts WHERE relative_path IN ('step/changes.txt','step/prompt.txt') ORDER BY relative_path");
+  assert.deepEqual(s.content(items[0].content_id),a);
+  assert.deepEqual(s.content(items[1].content_id),b);
+  const source=path.join(f.base,'blocks.json');
+  await s.exportProject({root:f.project,destination:source,idempotencyKey:'blocks-export'});
+  const target=new UnifiedDataStore(path.join(f.base,'blocks-restore'));
+  try {
+    await target.importProject({source,root:path.join(f.base,'blocks-imported'),idempotencyKey:'blocks-import'});
+    assert.deepEqual(target.content(items[0].content_id),a);
+    assert.deepEqual(target.content(items[1].content_id),b);
+  } finally {target.close();}
+  for(const [index,item] of items.entries()){
+    s.db.run('UPDATE content_chunks SET data=? WHERE content_id=? AND ordinal=0',[block,item.content_id]);
+    assert.equal(s.rows('SELECT refs FROM content_lifecycle_pool WHERE hash=?',[hash])[0]?.refs||0,1-index);
+    assert.deepEqual(s.content(items[1].content_id),b);
+  }
+});
+
+test('revision dictionaries preserve old state, content identity and portable bytes',async t=>{
+  const f=await fixture(t),s=f.store,run=f.run.runId;
+  const common=crypto.randomBytes(4096).toString('hex');
+  const versions=[];
+  for(let n=0;n<5;n++){
+    const bytes=Buffer.from(JSON.stringify({common,n}));
+    const id=s.putContent(bytes,'application/json','utf8');
+    s.db.run('UPDATE run_control SET metadata_content_id=? WHERE run_id=?',[id,run]);
+    const current=s.rows('SELECT revision FROM objects WHERE id=?',[run])[0].revision;
+    s.db.run('INSERT INTO object_revisions SELECT object_id,revision+1,content_id,actor_id,reason,created_at FROM object_revisions WHERE object_id=? AND revision=?',[run,current]);
+    s.db.run('UPDATE objects SET revision=revision+1 WHERE id=?',[run]);
+    s.saveRunControlRevision(run);
+    versions.push({id,bytes});
+  }
+  drainPacking(s);
+  assert.ok(s.rows("SELECT 1 FROM contents WHERE encoding='delta:utf8'").length>0);
+  await f.reopen();
+  for(const {id,bytes} of versions){
+    assert.deepEqual(f.store.content(id),bytes);
+    assert.equal(f.store.putContent(bytes,'application/json','utf8'),id);
+  }
+  const source=path.join(f.base,'deltas.json');
+  await f.store.exportProject({root:f.project,destination:source,idempotencyKey:'deltas-export'});
+  const target=new UnifiedDataStore(path.join(f.base,'deltas-restore'));
+  try {
+    await target.importProject({source,root:path.join(f.base,'deltas-imported'),idempotencyKey:'deltas-import'});
+    for(const {id,bytes} of versions)assert.deepEqual(target.content(id),bytes);
+  } finally {target.close();}
+});
+
+test('archived recovery expires only after successful migration and never races a restore',async t=>{
+  const f=await fixture(t),s=f.store,old=Date.now()-32*86400000;
+  const root=fs.realpathSync(f.project),identity='project-journal:'+root,key='project_journal.db';
+  const bytes=Buffer.from('SQLite format 3\0fixture'),hash=crypto.createHash('sha256').update(bytes).digest('hex');
+  const {requestId}=s.captureMigrationSource({identity,key,hash},bytes,{mimeType:'application/x-sqlite3'});
+  s.markMigrationSourceImported(identity,key);
+  s.db.run("UPDATE project_journal_entries SET output='kept',status='Completed'");
+  s.db.run('UPDATE events SET created_at=? WHERE request_id=?',[old,requestId]);
+  s.db.run(`INSERT INTO migration_jobs(id,actor_id,idempotency_key,input_hash,args_json,status,progress_json,created_at,updated_at)
+    VALUES('job',?,'job','hash',?,'completed','{}',?,?)`,[s.actorId,JSON.stringify({projectRoot:root,collection:'project-journal'}),old,old]);
+  s.db.run(`INSERT INTO migration_recycling(id,plan_id,source_identity,source_key,source_hash,source_content_id,original_path,byte_count,status,created_at,updated_at)
+    SELECT 'old','plan',source_identity,source_key,source_hash,source_content_id,'fixture',?,'trashed',?,? FROM migration_items WHERE source_identity=?`,[bytes.length,old,old,identity]);
+  const {StorageArchives}=require('../out/db/storageArchives.js');
+  const archive=new StorageArchives({rows:s.rows.bind(s),db:s.db,content:s.content.bind(s),summary:s.putStructuredContent.bind(s)});
+  const cutoff=Date.now()-30*86400000;
+  const page=archive.prepare(Date.now(),cutoff).page;
+  assert.ok(page);
+  s.db.run("UPDATE migration_recycling SET status='restoring' WHERE id='old'");
+  s.transaction(()=>archive.commit(page,cutoff));
+  assert.deepEqual(s.recyclingSnapshot('old').bytes,bytes);
+  s.db.run("UPDATE migration_recycling SET status='trashed' WHERE id='old'");
+  s.transaction(()=>archive.commit(page,cutoff));
+  assert.equal(s.rows("SELECT 1 FROM migration_recycling WHERE id='old'").length,0);
+  assert.equal(s.rows('SELECT source_content_id FROM migration_items WHERE source_identity=?',[identity])[0].source_content_id,null);
+  assert.equal(JSON.parse(s.content(s.rows('SELECT content_id FROM events WHERE request_id=?',[requestId])[0].content_id)).expired,true);
+  assert.equal(s.rows("SELECT output FROM project_journal_entries")[0].output,'kept');
+  assert.deepEqual(s.rows('PRAGMA foreign_key_check'),[]);
+});
+
+test('same-source output and older capture versions leave together, while different output stays readable',async t=>{
+  const f=await fixture(t),s=f.store,old=Date.now()-32*86400000;
+  const identity='agent-runs:'+fs.realpathSync(f.project),key='step/output.log',bytes=Buffer.from('raw PTY');
+  const hash=crypto.createHash('sha256').update(bytes).digest('hex');
+  const requests=[];
+  for(const body of [bytes.subarray(0,2),bytes]){
+    requests.push(s.captureMigrationSource({identity,key,hash:crypto.createHash('sha256').update(body).digest('hex')},
+      body,{sourceKind:'output'}).requestId);
+  }
+  s.markMigrationSourceImported(identity,key);
+  s.writeRunArtifact(f.run.projectId,{executionLogId:1,relativePath:key,hash,bytes});
+  s.writeRunArtifact(f.run.projectId,{executionLogId:1,relativePath:'other/output.log',bytes:Buffer.from('other'),hash:crypto.createHash('sha256').update('other').digest('hex')});
+  s.db.run("UPDATE events SET created_at=? WHERE kind='migration.source_captured'",[old]);
+  s.db.run("UPDATE runs SET status='Processed',finished_at=?",[old]);
+  s.db.run("UPDATE project_journal_entries SET status='Completed',output='kept'");
+  s.db.run('UPDATE project_run_artifacts SET updated_at=?',[old]);
+  s.db.run('UPDATE run_control SET delivery_pending=0,recovery_needed=0,process_pid=NULL,child_pid=NULL');
+  s.db.run("INSERT INTO run_terminal_retention VALUES(?,'output',1,?,0,?)",[f.run.runId,bytes.length,hash]);
+  s.beginContentPreparationRecovery();s.activateStorageContentLifecycle();
+  drainPacking(s);
+  assert.deepEqual(s.rows('SELECT relative_path FROM project_run_artifacts').map(r=>r.relative_path),['other/output.log']);
+  for(const id of requests)assert.equal(JSON.parse(s.content(s.rows('SELECT content_id FROM events WHERE request_id=?',[id])[0].content_id)).expired,true);
+  assert.equal(s.rows('SELECT output FROM project_journal_entries')[0].output,'kept');
+});
+
+test('installer retirement checks the embedded publisher, age, delivery and migration state',async t=>{
+  const f=await fixture(t),s=f.store,old=Date.now()-32*86400000;
+  const identity='agent-runs:'+fs.realpathSync(f.project);
+  function packageBytes(publisher,version){
+    const name=Buffer.from('extension/package.json');
+    const json=Buffer.from(JSON.stringify({publisher,name:'solopreneur-roadmap',version}));
+    const local=Buffer.alloc(30),directory=Buffer.alloc(46),end=Buffer.alloc(22);
+    local.writeUInt32LE(0x04034b50);local.writeUInt16LE(name.length,26);
+    directory.writeUInt32LE(0x02014b50);directory.writeUInt16LE(name.length,28);
+    for(const [header,offset] of [[local,14],[directory,16]]){
+      header.writeUInt32LE(require('node:zlib').crc32(json),offset);
+      header.writeUInt32LE(json.length,offset+4);header.writeUInt32LE(json.length,offset+8);
+    }
+    end.writeUInt32LE(0x06054b50);end.writeUInt16LE(1,8);end.writeUInt16LE(1,10);
+    end.writeUInt32LE(directory.length+name.length,12);end.writeUInt32LE(local.length+name.length+json.length,16);
+    return Buffer.concat([local,name,json,directory,name,end]);
+  }
+  for(const which of ['eligible','foreign','recent','unconfirmed']){
+    const key='step/solomap-'+which+'.vsix',bytes=packageBytes(which==='foreign'?'another':'SZLK',which);
+    const hash=crypto.createHash('sha256').update(bytes).digest('hex');
+    s.captureMigrationSource({identity,key,hash},bytes);
+    if(which!=='unconfirmed')s.markMigrationSourceImported(identity,key);
+    s.db.run(`INSERT INTO project_run_artifacts(project_id,execution_log_id,relative_path,content_id,sha256,mime_type,updated_at,artifact_kind)
+      SELECT ?,1,source_key,source_content_id,source_hash,'application/octet-stream',?,'retained' FROM migration_items WHERE source_key=?`,[f.run.projectId,old,key]);
+    s.db.run(`INSERT INTO migration_recycling(id,plan_id,source_identity,source_key,source_hash,source_content_id,original_path,byte_count,status,created_at,updated_at)
+      SELECT ?, 'plan',source_identity,source_key,source_hash,source_content_id,source_key,?,'trashed',?,? FROM migration_items WHERE source_key=?`,
+      [which,bytes.length,old,which==='recent'?Date.now():old,key]);
+  }
+  s.db.run("UPDATE events SET created_at=? WHERE kind='migration.source_captured'",[old]);
+  s.db.run("UPDATE runs SET status='Processed',finished_at=?",[old]);
+  s.db.run("UPDATE project_journal_entries SET status='Completed',output='installer.vsix'");
+  s.db.run('UPDATE run_control SET delivery_pending=0,recovery_needed=0,process_pid=NULL,child_pid=NULL');
+  drainPacking(s);
+  assert.equal(s.rows('SELECT id FROM migration_recycling').length,4);
+  s.db.run("UPDATE project_journal_entries SET output='kept'");
+  await f.reopen();
+  drainPacking(f.store);
+  assert.deepEqual(f.store.rows('SELECT id FROM migration_recycling ORDER BY id').map(r=>r.id),['foreign','recent','unconfirmed']);
 });

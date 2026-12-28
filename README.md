@@ -89,6 +89,8 @@ SoloMap creates a `.solopreneur/` folder inside your project root to keep it com
   └── solomap.db           <- Shared conversations, run indexes, artifacts, growth data, and memory
 ```
 
+Raw terminal replay is kept for 30 days after a task ends. Conversations, reports, results and session continuation remain available. After a successful migration, recovery copies of recycled legacy project databases and SoloMap installers are kept for 30 days. Once cleaned up, those files can no longer be restored through the extension. Unresolved migrations and active restores keep their copies.
+
 ---
 
 ## 📖 Methodology & Advanced Docs

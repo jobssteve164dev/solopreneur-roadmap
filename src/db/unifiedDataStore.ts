@@ -1,3 +1,5 @@
+import { decodeInline } from './storageBlocks.js';
+import { packedHeader } from './storagePacking.js';
 import * as crypto from 'crypto';
 import { ConversationTracking, describeFlowSnapshot } from '../conversationTracking';
 import * as fs from 'fs';
@@ -1204,7 +1206,7 @@ export class UnifiedDataStore {
   private storageLifecyclePhase = 0;
   private retention?: StorageRetention;
   private storageRetention(): StorageRetention {
-    return this.retention ||= new StorageRetention({rows:(sql,values)=>this.rows(sql,values),db:this.db,hasLiveRunProcess:row=>this.hasLiveRunProcess(row)});
+    return this.retention ||= new StorageRetention({summary:value=>this.putStructuredContent(value),content:id=>this.content(id),rows:(sql,values)=>this.rows(sql,values),db:this.db,hasLiveRunProcess:row=>this.hasLiveRunProcess(row)});
   }
   private readonly diagnosticScan = { operation: 0, error: 0 };
   private storageByproductsPreferCleanup = false;
@@ -3418,6 +3420,10 @@ export class UnifiedDataStore {
     assertCandidateImportAuthority(authority, this.root, this.databaseId, sourceRoot);
     const row = this.rows('SELECT encoding,chunk_index_json FROM contents WHERE id=?', [id])[0];
     if (!String(row.encoding).startsWith('chunked:')) {
+      if (String(row.encoding).startsWith('delta:')) {
+        this.db.run('UPDATE contents SET encoding=?,byte_length=?,stored_byte_length=?,data=? WHERE id=?', [`repair:${crypto.randomUUID()}:utf8`,bytes.length,bytes.length,bytes,id]);
+        return true;
+      }
       const stored = String(row.encoding).startsWith('gzip:') ? gzipSync(bytes, { level: 1 }) : bytes;
       this.db.run('UPDATE contents SET byte_length=?,stored_byte_length=?,data=? WHERE id=?', [bytes.length, stored.length, stored, id]);
       return true;
@@ -3906,7 +3912,7 @@ export class UnifiedDataStore {
         await new Promise<void>(resolve => setImmediate(resolve));
         assertLive();
       }
-      const stored = this.rows('SELECT COUNT(*) AS count,COALESCE(SUM(length(data)),0) AS bytes FROM content_chunks WHERE content_id=?', [id])[0];
+      const stored = this.rows('SELECT COUNT(*) AS count,COALESCE(SUM(length(data)),0) AS bytes FROM content_lifecycle_chunk_bytes WHERE content_id=?', [id])[0];
       if (Number(stored.count) !== prepared.chunks.length || Number(stored.bytes) !== prepared.storedByteLength) throw new Error('prepared_content_invalid');
     }
     const selected=this.selectPreparedContentPromotion(id,prepared,pin,assertLive);
@@ -4014,7 +4020,7 @@ export class UnifiedDataStore {
       const stored = Buffer.from(row.data as Uint8Array);
       if (stored.length !== Number(metadata.stored_byte_length)) throw new Error('content_integrity_error');
       let bytes: Buffer;
-      try { bytes = String(metadata.encoding).startsWith('gzip:') ? gunzipSync(stored, { maxOutputLength: Number(metadata.byte_length) }) : stored; }
+      try { bytes = decodeInline({rows:(sql,args)=>this.rows(sql,args)},String(metadata.encoding),stored,Number(metadata.byte_length)); }
       catch { throw new Error('content_integrity_error'); }
       if (bytes.length !== Number(metadata.byte_length) || digest(bytes) !== String(metadata.sha256)) throw new Error('content_integrity_error');
       return;
@@ -4028,7 +4034,7 @@ export class UnifiedDataStore {
       if (chunk.offset !== rawOffset || chunk.storedOffset !== storedOffset || !Number.isInteger(chunk.byteLength) || chunk.byteLength < 1 || chunk.byteLength > 65536 || !Number.isInteger(chunk.storedByteLength) || chunk.storedByteLength < 1 || chunk.storedByteLength > 65536 || !/^[a-f0-9]{64}$/.test(chunk.sha256) || typeof chunk.compressed !== 'boolean') throw new Error('content_integrity_error');
       const physicalOrdinal = chunk.ordinal ?? firstOrdinal + ordinal;
       if (!Number.isSafeInteger(physicalOrdinal) || physicalOrdinal < 0) throw new Error('content_integrity_error');
-      const row = this.rows('SELECT data FROM content_chunks WHERE content_id=? AND ordinal=?', [id, physicalOrdinal])[0];
+      const row = this.rows('SELECT data FROM content_lifecycle_chunk_bytes WHERE content_id=? AND ordinal=?', [id, physicalOrdinal])[0];
       if (!row) throw new Error('content_integrity_error');
       const stored = Buffer.from(row.data as Uint8Array);
       if (stored.length !== chunk.storedByteLength) throw new Error('content_integrity_error');
@@ -4075,7 +4081,7 @@ export class UnifiedDataStore {
       const stored = Buffer.from(metadata.data as Uint8Array);
       if (stored.length !== metadata.stored_byte_length) throw new Error('content_integrity_error');
       let bytes: Buffer;
-      try { bytes = String(metadata.encoding).startsWith('gzip:') ? gunzipSync(stored, { maxOutputLength: Number(metadata.byte_length) }) : stored; }
+      try { bytes = decodeInline({rows:(sql,args)=>this.rows(sql,args)},String(metadata.encoding),stored,Number(metadata.byte_length)); }
       catch { throw new Error('content_integrity_error'); }
       if (bytes.length !== metadata.byte_length || digest(bytes) !== metadata.sha256) throw new Error('content_integrity_error');
       return bytes.subarray(offset, end);
@@ -4093,7 +4099,7 @@ export class UnifiedDataStore {
       if (chunk.offset >= end || rawOffset <= offset) continue;
       const physicalOrdinal = chunk.ordinal ?? firstOrdinal + ordinal;
       if (!Number.isSafeInteger(physicalOrdinal) || physicalOrdinal < 0) throw new Error('content_integrity_error');
-      const row = this.rows('SELECT data FROM content_chunks WHERE content_id=? AND ordinal=?', [id, physicalOrdinal])[0];
+      const row = this.rows('SELECT data FROM content_lifecycle_chunk_bytes WHERE content_id=? AND ordinal=?', [id, physicalOrdinal])[0];
       if (!row) throw new Error('content_integrity_error');
       const stored = Buffer.from(row.data as Uint8Array);
       if (stored.length !== chunk.storedByteLength) throw new Error('content_integrity_error');
@@ -16333,7 +16339,8 @@ export class UnifiedDataStore {
     return row?{id:String(row.id),revision:Number(row.revision),createdAt:Number(row.created_at),updatedAt:Number(row.updated_at),archivedAt:row.archived_at,schemaVersion:row.schema_version,availability:row.availability,contentId:row.content_id}:null;
   }
   private runReportRequestHeader(actorId:string,key:string):Record<string,SqlValue>|null {
-    return this.rows('SELECT id,input_hash,status,result_content_id,result_inline_json,committed_sequence FROM requests WHERE actor_id=? AND idempotency_key=?',[actorId,key])[0] || null;
+    return this.rows('SELECT id,input_hash,status,result_content_id,result_inline_json,committed_sequence FROM requests WHERE actor_id=? AND idempotency_key=?',[actorId,key])[0]
+      || packedHeader({rows:(sql,args)=>this.rows(sql,args)},actorId,key);
   }
   public prepareRunReport(request:RunReportRequest):PreparedRunReport {
     this.assertDataWriteReader(request);
@@ -19886,7 +19893,7 @@ export class UnifiedDataStore {
         if(chunk.offset!==rawOffset || chunk.storedOffset!==storedOffset || !Number.isInteger(chunk.byteLength) || chunk.byteLength<1 || chunk.byteLength>65536 || !Number.isInteger(chunk.storedByteLength) || chunk.storedByteLength<1 || chunk.storedByteLength>65536 || !/^[a-f0-9]{64}$/.test(chunk.sha256) || typeof chunk.compressed!=='boolean')throw new Error('content_integrity_error');
         const physicalOrdinal=chunk.ordinal ?? firstOrdinal+ordinal;
         if(!Number.isSafeInteger(physicalOrdinal) || physicalOrdinal<0)throw new Error('content_integrity_error');
-        const part=this.rows('SELECT data FROM content_chunks WHERE content_id=? AND ordinal=?',[contentId,physicalOrdinal])[0];
+        const part=this.rows('SELECT data FROM content_lifecycle_chunk_bytes WHERE content_id=? AND ordinal=?',[contentId,physicalOrdinal])[0];
         if(!part)throw new Error('content_integrity_error');
         const stored=Buffer.from(part.data as Uint8Array);
         if(stored.length!==chunk.storedByteLength)throw new Error('content_integrity_error');
@@ -21455,7 +21462,7 @@ export class UnifiedDataStore {
     return Boolean(this.rows(`SELECT 1 FROM content_lifecycle_gc_members m JOIN content_lifecycle_gc_groups g ON g.id=m.group_id WHERE m.content_id=? AND g.state='sealed'`, [id])[0]);
   }
   private findActiveContent(sha256: string, mimeType: string, encoding: string, excludeId?: string): Record<string, SqlValue> | undefined {
-    const rows = this.rows('SELECT id,encoding FROM contents WHERE sha256=? AND mime_type=? AND encoding IN (?,?,?) AND id<>?', [sha256, mimeType, encoding, `gzip:${encoding}`, `chunked:${encoding}`, excludeId || '']);
+    const rows = this.rows('SELECT id,encoding FROM contents WHERE sha256=? AND mime_type=? AND encoding IN (?,?,?,?) AND id<>?', [sha256, mimeType, encoding, `gzip:${encoding}`, `chunked:${encoding}`, `delta:${encoding}`, excludeId || '']);
     const active = rows.find(row => !this.isContentRetired(String(row.id)));
     if (active) return active;
     // Keep the old codec prefix readable in older WAL snapshots; never revive this identity.
@@ -21770,7 +21777,7 @@ export class UnifiedDataStore {
         }
       }
       batch.retention = this.storageRetention().prepare(limit);
-      batch.pending = Boolean(batch.retention.expire || batch.retention.purge || batch.retention.tools?.length || batch.retention.migration || batch.retention.output || batch.expiredDiagnostic || batch.logCursor || batch.logTail !== undefined) || batch.nextContentCursor !== batch.contentCursor || batch.nextReceiptCursor !== batch.receiptCursor || batch.dirty.length > 0 || batch.dirtyReceipts.length > 0;
+      batch.pending = Boolean(batch.retention.archive || batch.retention.blocks?.length || batch.retention.terminal || batch.retention.expire || batch.retention.purge || batch.retention.tools?.length || batch.retention.migration || batch.retention.output || batch.expiredDiagnostic || batch.logCursor || batch.logTail !== undefined) || batch.nextContentCursor !== batch.contentCursor || batch.nextReceiptCursor !== batch.receiptCursor || batch.dirty.length > 0 || batch.dirtyReceipts.length > 0;
       return batch;
     });
   }
@@ -22442,7 +22449,12 @@ export class UnifiedDataStore {
       const selected = orderColumn ? columns.get(table)!.map(column => column === orderColumn
         ? `COALESCE(${quoteSqlIdentifier(column)},${legacyOrder}) AS ${quoteSqlIdentifier(column)}`
         : quoteSqlIdentifier(column)).join(',') : '*';
-      return this.rows(`SELECT ${selected} FROM ${quoteSqlIdentifier(table)} WHERE ${where}`, values);
+      const rows=this.rows(`SELECT ${selected} FROM ${quoteSqlIdentifier(table==='content_chunks'?'content_lifecycle_chunk_bytes':table)} WHERE ${where}`, values);
+      if (table==='contents') for (const row of rows) if (row.encoding==='delta:utf8') {
+        const bytes=this.content(String(row.id));
+        row.encoding='gzip:utf8'; row.data=gzipSync(bytes); row.stored_byte_length=row.data.byteLength;
+      }
+      return rows;
     };
     const completeContents = new Set<string>();
     const unavailableContents = new Map<string, Error>();
@@ -23051,9 +23063,15 @@ export class UnifiedDataStore {
       }
       const eventSequenceMap = new Map<number, number>();
       let sequence = Number(this.rows('SELECT COALESCE(MAX(sequence),0) AS sequence FROM events')[0].sequence);
-      const eventRows = tables.get('events') || [];
+      const packed = new Set(tables.get('terminal_receipts') || []);
+      for (const row of packed) {
+        if (this.rows('SELECT 1 FROM requests WHERE actor_id=? AND idempotency_key=?',[row.actor_id,row.idempotency_key])[0]
+          || this.rows('SELECT 1 FROM requests WHERE id=?',[row.request_id])[0]
+          || this.rows('SELECT 1 FROM events WHERE id=?',[row.id])[0]) throw new Error('project_import_conflict');
+      }
+      const eventRows = [...(tables.get('events') || []), ...packed];
       for (const row of eventRows.sort((left, right) => Number(left.sequence) - Number(right.sequence))) {
-        const previous = Number(row.sequence), staged = this.rows('SELECT sequence FROM events WHERE id=?', [row.id])[0];
+        const previous = Number(row.sequence), staged = this.rows(packed.has(row) ? 'SELECT sequence FROM terminal_receipts WHERE id=?' : 'SELECT sequence FROM events WHERE id=?', [row.id])[0];
         row.sequence = staged ? Number(staged.sequence) : ++sequence;
         eventSequenceMap.set(previous, Number(row.sequence));
       }

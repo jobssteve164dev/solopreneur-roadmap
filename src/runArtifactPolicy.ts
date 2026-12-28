@@ -1,3 +1,4 @@
+import { inflateRawSync } from 'zlib';
 import * as path from 'path';
 
 export type RunArtifactKind = 'prompt' | 'output' | 'control' | 'session' | 'change_evidence' | 'report';
@@ -48,4 +49,35 @@ export function runArtifactStorageKind(relativePath: string): RunArtifactStorage
   if (parts.some(part => !part || part === '.' || part === '..')) return 'retained';
   const directRunFile = parts.length === 2 || parts.length === 3 && /^\d+$/.test(parts[1]);
   return directRunFile ? 'retained' : 'byproduct';
+}
+
+/** Check the publisher inside the package. A filename alone is not provenance. */
+export function isSoloMapPackage(bytes:Buffer):boolean {
+  try {
+    const end=bytes.length-22;
+    if (end<0 || bytes.readUInt32LE(end)!==0x06054b50 || bytes.readUInt16LE(end+20)!==0) return false;
+    let pos=bytes.readUInt32LE(end+16),found=false;
+    const count=bytes.readUInt16LE(end+10);
+    if (pos+bytes.readUInt32LE(end+12)!==end || count===65535) return false;
+    for(let i=0;i<count;i++) {
+      if (bytes.readUInt32LE(pos)!==0x02014b50) return false;
+      const length=bytes.readUInt16LE(pos+28),name=bytes.toString('utf8',pos+46,pos+46+length);
+      if (name==='extension/package.json') {
+        if (found || bytes.readUInt16LE(pos+8)&1) return false;
+        const start=bytes.readUInt32LE(pos+42),method=bytes.readUInt16LE(pos+10),size=bytes.readUInt32LE(pos+20);
+        if (bytes.readUInt32LE(start)!==0x04034b50 || bytes.readUInt16LE(start+8)!==method ||
+            bytes.toString('utf8',start+30,start+30+bytes.readUInt16LE(start+26))!==name) return false;
+        const offset=start+30+bytes.readUInt16LE(start+26)+bytes.readUInt16LE(start+28);
+        if (size>1048576 || offset+size>pos || (method!==0 && method!==8)) return false;
+        const body=bytes.subarray(offset,offset+size);
+        const data=method===0?body:inflateRawSync(body,{maxOutputLength:1048576});
+        if (data.length!==bytes.readUInt32LE(pos+24)) return false;
+        const manifest=JSON.parse(data.toString());
+        if (manifest.name!=='solopreneur-roadmap' || String(manifest.publisher).toLowerCase()!=='szlk') return false;
+        found=true;
+      }
+      pos+=46+length+bytes.readUInt16LE(pos+30)+bytes.readUInt16LE(pos+32);
+    }
+    return found && pos===end;
+  } catch { return false; }
 }

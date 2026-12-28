@@ -61,7 +61,14 @@ export class ContentLifecycleGc {
     if (!row || !(row.data instanceof Uint8Array)) return;
     const text = Buffer.from(row.data).toString('utf8');
     let requestId: unknown;
-    try { requestId = JSON.parse(text)?.requestId; } catch { return; }
+    try {
+      const value=JSON.parse(text);
+      if (['stdout','stderr'].includes(value?.stream) && /^[a-f0-9]{64}$/.test(value.sha256)
+          && Number.isSafeInteger(value.sequence) && Number.isSafeInteger(value.offset)
+          && Number.isSafeInteger(value.byteLength) && Object.keys(value).length===5
+          && !this.store.rows('SELECT 1 FROM content_chunks WHERE content_id=?',[id])[0]) return Number(row.stored_byte_length);
+      requestId=value?.requestId;
+    } catch { return; }
     if (typeof requestId !== 'string') return;
     if (this.store.rows(`SELECT 1 FROM requests r JOIN events e ON e.request_id=r.id
       WHERE r.id=? AND r.status='committed' AND r.result_content_id IS NULL AND r.result_inline_json=?
@@ -205,7 +212,7 @@ export class ContentLifecycleGc {
             if ((!batch.candidates.length || batch.action === 'leaves') && this.smallLeaf(id,token) !== undefined) {
               batch.action = 'leaves';
               batch.candidates.push({ id, token });
-              if (batch.candidates.length >= 16) break;
+              if (batch.candidates.length >= 64) break;
               continue;
             }
             if (!batch.candidates.length) { batch.action = 'start'; batch.candidates.push({ id, token }); }
@@ -226,7 +233,7 @@ export class ContentLifecycleGc {
     const member = this.store.rows('SELECT * FROM content_lifecycle_gc_members WHERE group_id=? LIMIT 1', [batch.groupId!])[0];
     if (!member) return batch;
     batch.sourceId = String(member.content_id);
-    const chunks = this.store.rows('SELECT ordinal,length(data) AS bytes FROM content_chunks WHERE content_id=? ORDER BY ordinal LIMIT ?', [member.content_id, limit]);
+    const chunks = this.store.rows('SELECT ordinal,length(data) AS bytes FROM content_lifecycle_chunk_bytes WHERE content_id=? ORDER BY ordinal LIMIT ?', [member.content_id, limit]);
     let bytes = 0;
     batch.chunks = [];
     for (const chunk of chunks) {
@@ -366,8 +373,16 @@ export class ContentLifecycleGc {
           if (!batch.sourceId) { db.run('DELETE FROM content_lifecycle_gc_groups WHERE id=?', [group!.id]); break; }
           if (!this.store.rows('SELECT 1 FROM content_lifecycle_gc_members WHERE content_id=? AND group_id=?', [batch.sourceId, group!.id])[0]) return result;
           if (batch.chunks?.length) {
-            for (const chunk of batch.chunks) db.run('DELETE FROM content_chunks WHERE content_id=? AND ordinal=?', [batch.sourceId, chunk.ordinal]);
-            result.reclaimedStoredBytes = batch.chunks.reduce((total, chunk) => total + chunk.bytes, 0);
+            for (const chunk of batch.chunks) {
+              const args=[batch.sourceId,chunk.ordinal];
+              // A pooled block releases its payload exactly once, including when
+              // multiple ordinals in this transaction point at the same block.
+              const bytes=this.store.rows(`SELECT CASE WHEN typeof(c.data)='text' THEN
+                COALESCE((SELECT length(p.data) FROM content_lifecycle_pool p WHERE p.hash=c.data AND p.refs=1),0)
+                ELSE length(c.data) END AS bytes FROM content_chunks c WHERE content_id=? AND ordinal=?`,args)[0]?.bytes;
+              db.run('DELETE FROM content_chunks WHERE content_id=? AND ordinal=?',args);
+              result.reclaimedStoredBytes+=Number(bytes || 0);
+            }
           } else if (batch.incomingCursor !== undefined && !batch.incomingComplete) {
             this.purgeIncomingEdges(batch.edges || []);
             db.run('UPDATE content_lifecycle_gc_members SET purge_cursor=? WHERE content_id=?', [batch.incomingCursor, batch.sourceId]);
@@ -376,9 +391,11 @@ export class ContentLifecycleGc {
           } else {
             this.purgeIncomingEdges(batch.edges || []);
             db.run('DELETE FROM content_lifecycle_release_holds WHERE content_id=?', [batch.sourceId]);
+            const lastBase=this.store.rows(`SELECT length(p.data) AS bytes FROM contents c JOIN content_lifecycle_pool p
+              ON p.hash=lower(hex(substr(c.data,1,32))) WHERE c.id=? AND c.encoding LIKE 'delta:%' AND p.refs=1`,[batch.sourceId])[0];
             db.run('DELETE FROM contents WHERE id=?', [batch.sourceId]);
             db.run('DELETE FROM content_lifecycle_gc_members WHERE content_id=?', [batch.sourceId]);
-            result.deletedContents = 1; result.reclaimedStoredBytes = batch.bytes || 0;
+            result.deletedContents = 1; result.reclaimedStoredBytes = Number(lastBase?.bytes || 0)+(batch.bytes || 0);
           }
           db.run('UPDATE content_lifecycle_gc_state SET deleted_contents=deleted_contents+?,reclaimed_stored_bytes=reclaimed_stored_bytes+? WHERE id=1', [result.deletedContents, result.reclaimedStoredBytes]);
           break;

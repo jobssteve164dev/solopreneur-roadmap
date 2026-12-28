@@ -1,17 +1,18 @@
-import type { DiskDatabase, SqlValue } from './diskDatabase.js';
+import { StorageArchives,type ArchivePage,type ArchiveStore } from './storageArchives.js';
+import { prepareBlocks,commitBlocks } from './storageBlocks.js';
+import { prepareTerminal,commitTerminal,type TerminalPage } from './storagePacking.js';
+import type { SqlValue } from './diskDatabase.js';
 
 type Row = Record<string, SqlValue>;
-interface Store {
-  rows(sql: string, values?: SqlValue[]): Row[];
-  db: DiskDatabase;
-  hasLiveRunProcess(row: Row): boolean;
-}
 const day = 86_400_000;
-export const retentionDays = { operation: 7, error: 30, terminal: 30, duplicateOutput: 7, migrationFileList: 30, toolExecution: 30 } as const;
+export const retentionDays = { operation: 7, error: 30, terminal: 30, recovery: 30, duplicateOutput: 7, migrationFileList: 30, toolExecution: 30 } as const;
 export interface RetentionPage {
   more: boolean;
   tools?: {operationId:string; invocationId:string; updated:number}[];
   migration?: { id: string; updated: number; status: string; summary: string };
+  archive?: ArchivePage;
+  blocks?: ReturnType<typeof prepareBlocks>;
+  terminal?: TerminalPage;
   expire?: string;
   purge?: boolean;
   output?: { runId: string; first: number; count: number };
@@ -36,7 +37,8 @@ export class StorageRetention {
   private revisitMirrors = false;
   private toolCursor = 0;
   private nextTool = 0;
-  constructor(private readonly store: Store) {}
+  private archives:StorageArchives;
+  constructor(private readonly store: ArchiveStore) { this.archives=new StorageArchives(store); }
 
   prepare(limit: number): RetentionPage {
     const page: RetentionPage = { more: false };
@@ -63,6 +65,12 @@ export class StorageRetention {
       if (rows.length === 16 || page.migration) page.more = true;
       else { this.migrationCursor = 0; this.nextMigration = now + 3_600_000; }
     }
+    const archives=this.archives.prepare(now,now-retentionDays.recovery*day);
+    page.archive=archives.page;
+    if (archives.more) page.more=true;
+    page.blocks = prepareBlocks(this.store,limit);
+    page.terminal = prepareTerminal(this.store,limit);
+    if (page.terminal) page.more = true;
     page.purge = Boolean(this.pending());
     if (page.purge) page.more = true;
     if (now >= this.nextRun) {
@@ -208,6 +216,9 @@ export class StorageRetention {
       this.store.db.run('UPDATE migration_jobs SET progress_json=? WHERE id=? AND status=? AND updated_at=?',
         [job.summary,job.id,job.status,job.updated]);
     }
+    if (page.archive) this.archives.commit(page.archive,now-retentionDays.recovery*day);
+    if (page.blocks) commitBlocks(this.store,page.blocks);
+    if (page.terminal) commitTerminal(this.store,page.terminal);
     if (page.expire || page.purge) this.retire(page,now);
     const output = page.output;
     const cutoff = now - retentionDays.duplicateOutput*day;
