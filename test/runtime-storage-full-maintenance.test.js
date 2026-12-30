@@ -150,6 +150,28 @@ for(const serialized of [false,true])test(`real Source transport re-admits compl
   assert.equal(observer.rows('SELECT status FROM database_storage_maintenance ORDER BY started_at DESC LIMIT 1')[0].status,'completed');
 });
 
+for (const [message,expectedCutover] of [
+  ['runtime_data_domain_exited:writer-actor:75',true],
+  ['database_generation_cutover',true],
+  ['runtime_data_domain_exited:writer-actor:76',false],
+  ['migration_failed',false]
+]) test('writer shutdown during migration drain: '+message,async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'solomap-drain-cutover-'));
+  t.after(()=>removeOwnedEntry(root,root));
+  const setup=new UnifiedDataStore(root),databaseId=setup.databaseId;setup.close();
+  const domains=await RuntimeDataExecutionDomains.start({root,databaseId});
+  const writer=domains.writer,control=writer.performControl.bind(writer);
+  let interrupted=false;
+  writer.performControl=async(id,request,...args)=>{
+    if(request.action!=='wait_for_migrations')return control(id,request,...args);
+    interrupted=request.input.interrupt;
+    throw new Error(message);
+  };
+  if(expectedCutover)await domains.close();
+  else await assert.rejects(domains.close(),{message});
+  assert.equal(interrupted,true);
+});
+
 test('actual compaction waits outside its lane for preceding and subsequently admitted complete maintenance',async t=>{
   const watchdog=setTimeout(()=>{process.stderr.write('owned generation dependency regression did not drain\n');process.exit(1);},60000);watchdog.unref();
   const base=fs.mkdtempSync(path.join(os.tmpdir(),'solomap-maintenance-generation-dependency-')),root=path.join(base,'data'),projectRoot=path.join(base,'project');fs.mkdirSync(projectRoot);

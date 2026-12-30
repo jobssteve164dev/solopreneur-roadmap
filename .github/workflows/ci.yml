@@ -36,5 +36,8 @@ jobs:
       - name: Compile
         run: npm run compile
 
+      - name: Verify schema upgrades, foreign key query plans and compaction shutdown
+        run: node scripts/run-node-tests.cjs test/database-generation-foreign-keys.test.js test/storage-cold-alias-migration.test.js test/runtime-storage-full-maintenance.test.js test/recycling-generation-continuation.test.js
+
       - name: Run stable tests
         run: node --test test/learning-filters-regression.test.js test/local-dev-install.test.js test/website-passport.test.js

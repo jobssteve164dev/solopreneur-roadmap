@@ -3,6 +3,7 @@ import * as crypto from 'crypto';
 import * as os from 'os';
 import * as fs from 'fs';
 import { Worker } from 'worker_threads';
+import { isDatabaseGenerationCutoverError } from './databaseGeneration.js';
 
 import type { RuntimeDataRequest } from './autonomousRuntimeControl';
 import type { RuntimeDataOperations } from './runtimeDataOperations';
@@ -504,7 +505,10 @@ class RuntimeDomainWorker {
       if(this.affinity==='writer-actor' && this.worker && !this.exited && !this.terminalError){
         try{
           await this.performControl(++this.sequence,{action:'wait_for_migrations',input:{interrupt:true}});
-        }catch(error){if(!this.terminalError)migrationDrainError=error;}
+        } catch (error) {
+          // The fenced writer can acknowledge cutover or exit before the drain reply.
+          if (!this.terminalError && !isDatabaseGenerationCutoverError(error)) migrationDrainError = error;
+        }
       }
       while(this.continuations.activeCount || [...this.pending.values()].some(work=>work.kind==='request' && runtimeContinuableOperations.has(work.label))
         || this.requestQueue.some(work=>work.kind==='request' && runtimeContinuableOperations.has(work.request.operation)))await new Promise<void>(resolve=>setTimeout(resolve,5));
