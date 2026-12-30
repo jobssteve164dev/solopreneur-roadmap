@@ -162,13 +162,17 @@ test('every content-parent lookup generated for the complete application schema 
   }finally{store.close();for(const name of fs.readdirSync(root))fs.unlinkSync(path.join(root,name));fs.rmdirSync(root);}
 });
 
-test('candidate preparation adds only the twelve missing reverse indexes for actually mutable parent families',t=>{
+test('candidate preparation reuses the two migration indexes and adds only the remaining reverse indexes',t=>{
   const {UnifiedDataStore}=require('../out/db/unifiedDataStore.js');
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'solomap-generation-mutable-plans-')),store=new UnifiedDataStore(root);
   const parents=new Set(['outbox','growth_live_edges','growth_live_signals','growth_live_module_labels','growth_live_items','growth_edges','growth_signals','growth_module_labels','growth_items','events','growth_snapshots','object_revisions','objects','requests']);
   try{
     const before=store.rows('SELECT COUNT(*) AS n FROM contents')[0].n;
-    assert.equal(store.prepareDatabaseGenerationForeignKeyIndexes().length,12);
+    const existing=['generation_fk_migration_items_source_capture_request_id','generation_fk_migration_source_json_versions_request_id'];
+    for(const index of existing)assert.equal(store.rows("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?",[index]).length,1,index);
+    const added=store.prepareDatabaseGenerationForeignKeyIndexes();
+    assert.equal(added.length,10);
+    assert.equal(new Set([...existing,...added]).size,12);
     const schemaCookie=store.rows('PRAGMA main.schema_version')[0].schema_version;
     assert.deepEqual(store.prepareDatabaseGenerationForeignKeyIndexes(),[]);assert.equal(store.rows('PRAGMA main.schema_version')[0].schema_version,schemaCookie);
     assert.equal(store.rows('SELECT COUNT(*) AS n FROM contents')[0].n,before);
@@ -189,7 +193,9 @@ test('an index with a different collation cannot suppress the required candidate
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'solomap-generation-index-collation-')),store=new UnifiedDataStore(root);
   try{
     store.db.run('CREATE INDEX owned_wrong_collation ON relations(target_id COLLATE NOCASE)');
-    assert.equal(store.prepareDatabaseGenerationForeignKeyIndexes().length,12);
+    const added=store.prepareDatabaseGenerationForeignKeyIndexes();
+    assert.equal(added.length,10);
+    assert.ok(added.includes('generation_fk_relations_target_id'));
     const plan=store.rows("EXPLAIN QUERY PLAN SELECT rowid FROM relations WHERE target_id='probe'").map(row=>row.detail).join('\n');
     assert.match(plan,/SEARCH relations USING.*generation_fk_relations_target_id/);
     assert.equal(store.rows("SELECT 1 FROM sqlite_schema WHERE name='owned_wrong_collation'").length,1);
