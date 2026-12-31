@@ -79,3 +79,59 @@ test('file fingerprints support a project root alias and reject a file symlink o
   assert.ok(evidence.files['result.txt']); assert.equal(matchesRunFileEvidence(alias, 'result.txt', evidence.files['result.txt']), true);
   assert.equal(Object.hasOwn(evidence.files, 'outside-link.txt'), false);
 });
+
+test('unversioned snapshots and hashes use bounded concurrency and retain fresh byte evidence', async t => {
+  const { snapshotWorkspace, captureRunGitEvidence, matchesRunFileEvidence } = require('../out/runWorkspace.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'solomap-evidence-refresh-'));
+  for (let i = 0; i < 80; i++) fs.writeFileSync(path.join(root, String(i)), 'one');
+  const stat = fs.promises.stat, open = fs.promises.open;
+  let pending = 0, peak = 0, reads = 0;
+  t.mock.method(fs.promises, 'stat', async (...args) => {
+    peak = Math.max(peak, ++pending);
+    try { return await stat(...args); } finally { pending--; }
+  });
+  t.mock.method(fs.promises, 'open', async (...args) => {
+    if (String(args[0]).startsWith(root + path.sep)) reads++;
+    return open(...args);
+  });
+  const snapshot = await snapshotWorkspace(root);
+  assert.ok(peak > 1 && peak <= 32);
+  const capture = () => captureRunGitEvidence(root, '', snapshot);
+  const first = await capture();
+  assert.equal(Object.keys(first.files).length, 80);
+  assert.equal(reads, 80);
+  reads = 0;
+  assert.deepEqual((await capture()).files, first.files);
+  if (fs.statSync(path.join(root, '0'), { bigint: true }).ctimeNs % 1000000n !== 0n) assert.ok(reads < 80);
+  const file = path.join(root, '0');
+  const before = fs.statSync(file);
+  fs.writeFileSync(file, 'two');
+  fs.utimesSync(file, before.atime, before.mtime);
+  fs.renameSync(path.join(root, '1'), path.join(root, 'moved'));
+  fs.symlinkSync(file, path.join(root, '1'));
+  const next = await capture();
+  assert.equal(matchesRunFileEvidence(root, '0', next.files['0']), true);
+  assert.notEqual(next.files['0'].digest, first.files['0'].digest);
+  assert.equal(Object.hasOwn(next.files, '1'), false);
+});
+
+test('a moving file retries without publishing stale hashes or preventing other evidence', async t => {
+  const { snapshotWorkspace, captureRunGitEvidence, matchesRunFileEvidence } = require('../out/runWorkspace.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'solomap-workspace-moving-'));
+  for (const name of ['stable', 'once', 'active']) fs.writeFileSync(path.join(root, name), 'start');
+  const open = fs.promises.open;
+  let once = true;
+  t.mock.method(fs.promises, 'open', async (file, ...args) => {
+    const handle = await open(file, ...args);
+    if (file === path.join(root, 'active') || (once && file === path.join(root, 'once'))) {
+      if (file === path.join(root, 'once')) once = false;
+      fs.appendFileSync(file, 'more');
+    }
+    return handle;
+  });
+  const snapshot = await snapshotWorkspace(root);
+  const evidence = await captureRunGitEvidence(root, '', snapshot);
+  assert.ok(snapshot.active);
+  assert.equal(Object.hasOwn(evidence.files, 'active'), false);
+  for (const name of ['once', 'stable']) assert.ok(matchesRunFileEvidence(root, name, evidence.files[name]));
+});

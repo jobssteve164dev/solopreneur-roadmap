@@ -47,6 +47,21 @@ test('actual final Agent ready failure rolls back the complete intent, journal, 
   const result=await f.launch();assert.equal(result.revision,5);assert.equal(result.receipt.revision,5);assert.equal(f.store.readRunBinding(result.projectId,result.status.rootExecutionLogId).headRevision,2);exited(f.store);
 });
 
+test('new ordinary launches avoid the recovery probe while redelivery keeps the original run',async t=>{
+  const f=await fixture(t);
+  const publish=f.store.publishAgentLaunch.bind(f.store);
+  let probes=0;
+  f.store.publishAgentLaunch=(projectId,locationId,...args)=>{
+    if(!locationId)probes++;
+    return publish(projectId,locationId,...args);
+  };
+  const created=await f.launch();
+  assert.equal(probes,0);
+  const repeated=await f.launch();
+  assert.equal(probes,1);
+  assert.equal(repeated.runId,created.runId);
+});
+
 test('actual recovery claims the original launch without adopting later incoming text and returns the current decorated result',async t=>{
   const f=await fixture(t),first=await f.launch();assert.equal(first.revision,5);
   f.input.prompt='另一次输入不得覆盖已保存原请求';f.input.metadata={retained:'另一份metadata'};

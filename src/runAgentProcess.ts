@@ -49,11 +49,12 @@ async function main(): Promise<void> {
   let diagnosticQueue = Promise.resolve();
   const recordDeliveryStage = (scope: string, pid = process.pid, status: 'start' | 'ok' | 'error' = 'ok'): void => {
     if (!diagnosticTraceId) return;
-    const occurredAt = new Date().toISOString();
+    const recordedAt = Date.now();
+    const occurredAt = new Date(recordedAt).toISOString();
     diagnosticQueue = diagnosticQueue.then(() => sendRuntimeDataRequest(globalDataPath, { operation: 'append_diagnostic_event', input: {
         kind: 'operation', occurredAt, scope,
         payload: { traceId: diagnosticTraceId, interactionId: diagnosticInteractionId, status, durationMs: 0,
-          elapsedMs: Math.max(0, Date.now() - deliveryStartedAt), ...(Number.isInteger(pid) && pid > 0 ? { pid } : {}) },
+          elapsedMs: Math.max(0, recordedAt - deliveryStartedAt), ...(Number.isInteger(pid) && pid > 0 ? { pid } : {}) },
         idempotencyKey: `runner-diagnostic:${diagnosticTraceId}:${process.pid}:${++diagnosticSequence}`
       } }).then(() => undefined)).catch(() => undefined);
   };
@@ -90,14 +91,17 @@ async function main(): Promise<void> {
   const identity = { projectId: plan.projectId, executionLogId };
   const claimKey = `run:${plan.runId}:${plan.generation}:claim:${crypto.randomUUID()}`;
   let state: RunState;
+  let latest: RunState = plan;
   for (;;) {
-    const latest = await request<RunState>('read_run_state', identity);
     if (latest.generation !== plan.generation) throw new Error('run_owner_conflict');
     if (latest.turnId !== plan.turnId) throw new Error('checkpoint_turn_conflict');
     try {
       state = await request<RunState>('claim_run', { ...identity, expectedRevision: latest.revision, agentPid: process.pid, processBirth: processBirth(process.pid), ...(process.env.SOLOMAP_TERMINAL_DELIVERY_ID ? { terminalDeliveryId: process.env.SOLOMAP_TERMINAL_DELIVERY_ID } : {}), idempotencyKey: claimKey });
       break;
-    } catch (error) { if ((error as Error).message !== 'revision_conflict') throw error; }
+    } catch (error) {
+      if ((error as Error).message !== 'revision_conflict') throw error;
+      latest = await request<RunState>('read_run_state', identity);
+    }
   }
   recordDeliveryStage('terminal.delivery.runner.claim');
   const generation = state.generation;
@@ -125,12 +129,14 @@ async function main(): Promise<void> {
   };
   const patch = async (fields: Record<string, unknown>): Promise<void> => {
     for (;;) {
-      state = await request<RunState>('read_run_state', identity);
       if (state.generation !== generation) throw new Error('run_owner_conflict');
       try {
         state = await request<RunState>('patch_run_state', { ...identity, generation, expectedRevision: state.revision, patch: fields, idempotencyKey: `run:${plan.runId}:${generation}:process:${crypto.randomUUID()}` });
         return;
-      } catch (error) { if ((error as Error).message !== 'revision_conflict') throw error; }
+      } catch (error) {
+        if ((error as Error).message !== 'revision_conflict') throw error;
+        state = await request<RunState>('read_run_state', identity);
+      }
     }
   };
   const interactive = Boolean(plan.status.interactiveSession);
@@ -336,6 +342,10 @@ async function main(): Promise<void> {
         process.stdin.pause();
       });
     }
+    if (executionKind === 'formal') {
+      const pid = child.pid;
+      child.once('exit', () => recordDeliveryStage('terminal.delivery.agent.exit', pid));
+    }
     exited = once(child, 'close') as Promise<[number | null, NodeJS.Signals | null]>;
     // Observe spawn rejection immediately, including a missing shell.
     void exited.catch(() => undefined);
@@ -378,8 +388,8 @@ async function main(): Promise<void> {
     }
     (child.stdio[3] as NodeJS.WritableStream).end('launch\n');
     recordDeliveryStage(`terminal.delivery.${executionKind === 'formal' ? 'agent' : 'preflight'}.launch`, child.pid!);
-    await diagnosticQueue;
     const result = await finished;
+    if (executionKind === 'formal') recordDeliveryStage('terminal.delivery.agent.closed', child.pid!);
     const [exitCode, signal] = result[2] as [number | null, NodeJS.Signals | null];
     const code = exitCode ?? (signal === 'SIGINT' ? 130 : 143);
     await checkStopped();
@@ -393,6 +403,11 @@ async function main(): Promise<void> {
     await stdoutDisplay(bytes);
   };
   try {
+    const rollbackRequired = interactive || plan.status.runKind === 'agent_review_revision' || plan.status.preSessionGitBackup === true;
+    if (rollbackRequired) recordDeliveryStage('terminal.delivery.rollback.snapshot', process.pid, 'start');
+    const initialBaseline = String(state.status.baseGitHash || '');
+    // Start after claim. The launch gate still waits for the rollback revision.
+    const rollback = rollbackRequired ? captureRollbackBaseline(initialBaseline) : Promise.resolve('');
     if (interactive) {
       reconnectOutputOffset = (await request<{ totalBytes: number }>('read_run_log_head', { ...identity, stream: 'output' })).totalBytes;
       reconnectServer = new ForegroundTerminalReconnectServer({
@@ -417,16 +432,10 @@ async function main(): Promise<void> {
       claudeConfigDirOverride = context?.configDirOverride === null ? null : String(context?.configDirOverride || context?.claudeHome || '') || undefined;
       if (claudeConfigDirOverride && !path.isAbsolute(claudeConfigDirOverride)) throw new Error('identity_provider_context_invalid');
     }
-    const rollbackRequired = interactive || plan.status.runKind === 'agent_review_revision' || plan.status.preSessionGitBackup === true;
-    if (rollbackRequired) recordDeliveryStage('terminal.delivery.rollback.snapshot', process.pid, 'start');
-    let baseGitHash = String(state.status.baseGitHash || '');
-    if (!baseGitHash) {
-      baseGitHash = rollbackRequired
-        ? await captureRollbackBaseline()
-        : await readWorkspaceGitHead(projectRoot);
-    } else if (rollbackRequired) {
-      baseGitHash = await captureRollbackBaseline(baseGitHash);
-    }
+    const currentBaseline = String(state.status.baseGitHash || '');
+    const baseGitHash = rollbackRequired
+      ? await (currentBaseline === initialBaseline ? rollback : captureRollbackBaseline(currentBaseline))
+      : currentBaseline || await readWorkspaceGitHead(projectRoot);
     if (rollbackRequired) recordDeliveryStage('terminal.delivery.rollback.snapshot', process.pid, baseGitHash ? 'ok' : 'error');
     if (baseGitHash !== String(state.status.baseGitHash || '')) {
       await patch({ baseGitHash });
@@ -525,6 +534,7 @@ async function main(): Promise<void> {
     displayErrors.forEach((listener, output) => output.removeListener('error', listener));
     await Promise.all(displayFiles.map(async file => { await (await file)?.close(); }));
     await reconnectServer?.close(Number.isInteger(process.exitCode) ? Number(process.exitCode) : undefined);
+    await diagnosticQueue;
   }
 }
 

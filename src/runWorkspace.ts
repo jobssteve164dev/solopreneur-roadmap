@@ -15,18 +15,78 @@ export interface RunGitEvidence {
 
 export interface RunFileEvidence { algorithm: 'sha1' | 'sha256'; format: 'git-blob' | 'bytes'; digest: string }
 
+async function visitFiles(paths: string[], concurrency: number, visit: (relative: string) => Promise<void>): Promise<void> {
+  let next = 0;
+  const worker = async () => {
+    try {
+      while (next < paths.length) await visit(paths[next++]);
+    } catch (error) {
+      next = paths.length;
+      throw error;
+    }
+  };
+  const results = await Promise.allSettled(Array.from({ length: Math.min(paths.length, concurrency) }, worker));
+  for (const result of results) if (result.status === 'rejected') throw result.reason;
+}
+
+// Only keep digests in this worker. Revalidate the physical path and file identity on every pass.
+const fingerprints = new Map<string, { identity: string; digest: string }>();
+function fileIdentity(stat: fs.BigIntStats): string {
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+}
+
 async function captureFileHashes(root: string, relativePaths: string[], files: Record<string, RunFileEvidence>): Promise<void> {
   const physicalRoot = await fs.promises.realpath(root);
-  for (const relative of new Set(relativePaths.filter(relative => !skip(relative)))) {
+  const changed = new Error('workspace_file_changed');
+  const capture = async (relative: string, retry = true): Promise<void> => {
     const full = path.resolve(root, relative);
+    const key = path.resolve(physicalRoot, relative);
+    const contained = path.relative(physicalRoot, key);
+    delete files[relative];
+    if (!contained || contained === '..' || contained.startsWith('..' + path.sep) || path.isAbsolute(contained)) return;
     try {
-      const stat = await fs.promises.lstat(full);
-      if (!stat.isFile() || await fs.promises.realpath(full) !== path.resolve(physicalRoot, relative)) { delete files[relative]; continue; }
-      const hash = crypto.createHash('sha256');
-      for await (const bytes of fs.createReadStream(full)) hash.update(bytes);
-      files[relative] = { algorithm: 'sha256', format: 'bytes', digest: hash.digest('hex') };
-    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; delete files[relative]; }
-  }
+      const stat = await fs.promises.lstat(full, { bigint: true });
+      if (!stat.isFile() || await fs.promises.realpath(full) !== key) return;
+      const identity = fileIdentity(stat);
+      const cached = fingerprints.get(key);
+      let digest = cached?.identity === identity ? cached.digest : '';
+      if (!digest) {
+        const handle = await fs.promises.open(key, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+        try {
+          const opened = await handle.stat({ bigint: true });
+          if (!opened.isFile() || fileIdentity(opened) !== identity) throw changed;
+          const hash = crypto.createHash('sha256');
+          const buffer = Buffer.allocUnsafe(Number(stat.size > 65536n ? 65536n : stat.size));
+          let remaining = stat.size;
+          while (remaining > 0n) {
+            const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+            if (!bytesRead) break;
+            hash.update(buffer.subarray(0, bytesRead));
+            remaining -= BigInt(bytesRead);
+          }
+          if (remaining !== 0n || fileIdentity(await handle.stat({ bigint: true })) !== identity) throw changed;
+          digest = hash.digest('hex');
+        } finally { await handle.close(); }
+      }
+      // Coarse timestamps cannot distinguish immediate same-size rewrites.
+      if (stat.ino && stat.ctimeNs % 1000000n !== 0n) {
+        fingerprints.delete(key);
+        fingerprints.set(key, { identity, digest });
+        if (fingerprints.size > 16384) fingerprints.delete(fingerprints.keys().next().value!);
+      }
+      files[relative] = { algorithm: 'sha256', format: 'bytes', digest };
+    } catch (error) {
+      if (error === changed) {
+        // A continuously changing file cannot certify a deliverable. Keep its
+        // snapshot entry, but never attach a stale digest or block session close.
+        fingerprints.delete(key);
+        if (retry) return capture(relative, false);
+        return;
+      }
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  };
+  await visitFiles([...new Set(relativePaths.filter(relative => !skip(relative)))], 8, capture);
 }
 
 export function matchesRunFileEvidence(root: string, relative: string, evidence: RunFileEvidence | undefined): boolean {
@@ -150,20 +210,24 @@ export async function snapshotWorkspace(root: string): Promise<WorkspaceSnapshot
     if (![0, 1].includes(ignored.code)) throw new Error(`workspace_ignore_check_failed:${ignored.code}`);
     const excluded = new Set(ignored.output.split('\0').filter(Boolean));
     const accepted = files.filter(relative => !excluded.has(relative));
-    for (let index = 0; index < accepted.length; index += 32) await Promise.all(accepted.slice(index, index + 32).map(record));
+    await visitFiles(accepted, 32, record);
     await record('.solopreneur/roadmap.csv');
   } else {
     const generated = new Set(['out', 'dist', 'build', 'coverage', '.next', '.nuxt', '.cache', '.turbo']);
-    const walk = async (directory: string): Promise<void> => {
+    const directories = [root];
+    const paths: string[] = [];
+    while (directories.length) {
+      const directory = directories.pop()!;
       for (const entry of await fs.promises.readdir(directory, { withFileTypes: true })) {
         const full = path.join(directory, entry.name);
         const relative = path.relative(root, full).split(path.sep).join('/');
         if (skip(relative)) continue;
-        if (entry.isDirectory()) { if (!generated.has(entry.name)) await walk(full); }
-        else if (entry.isFile()) await record(relative);
+        if (entry.isDirectory()) { if (!generated.has(entry.name)) directories.push(full); }
+        else if (entry.isFile()) paths.push(relative);
+        if (paths.length >= 256) await visitFiles(paths.splice(0), 32, record);
       }
     };
-    await walk(root);
+    await visitFiles(paths, 32, record);
   }
   return snapshot;
 }

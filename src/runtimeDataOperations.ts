@@ -902,7 +902,7 @@ export function createRuntimeDataOperations(store: UnifiedDataStore, workspaceCo
         if (!path.isAbsolute(String(launch.workspaceRoot || ''))) throw new Error('invalid_run_request');
         if (launch.launchIntentId) {
           const project = await readProject({ root: launch.workspaceRoot });
-          if (project) {
+          if (project && (launch.flowRole || launch.launchSlotId || store.hasRunAllocation(project.projectId, 'intent', launch.launchIntentId))) {
             const existing = await store.publishAgentLaunch(project.projectId,undefined,launch,publicationCommit(request),options);
             if (existing) return existing;
           }

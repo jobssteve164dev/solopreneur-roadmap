@@ -38,6 +38,10 @@ export async function retainPreSessionGitCommit(projectPath: string, revision: s
   const verified = await runGitCommand(projectPath, ['rev-parse', '--verify', `${candidate}^{commit}`], 5_000);
   const commit = verified.status === 0 ? verified.stdout.trim().toLowerCase() : '';
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) return null;
+  return retainVerifiedCommit(projectPath, commit);
+}
+
+async function retainVerifiedCommit(projectPath: string, commit: string): Promise<string | null> {
   const retained = await runGitCommand(projectPath, ['update-ref', '--no-deref', `refs/solomap/backups/${commit}`, commit], 5_000);
   if (retained.status !== 0) {
     console.warn('SoloMap pre-session Git snapshot retention failed:', retained.stderr);
@@ -50,10 +54,9 @@ export async function createPreSessionGitCommit(projectPath: string): Promise<st
   const indexPath = path.join(os.tmpdir(), `solomap-backup-index-${process.pid}-${crypto.randomUUID()}`);
   const indexLockPath = `${indexPath}.lock`;
   try {
-    const isRepo = await runGitCommand(projectPath, ['rev-parse', '--is-inside-work-tree'], 5_000);
-    if (isRepo.status !== 0) return null;
-    const head = await runGitCommand(projectPath, ['rev-parse', '--verify', 'HEAD'], 5_000);
-    const headRevision = head.status === 0 ? head.stdout.trim() : '';
+    const repo = await runGitCommand(projectPath, ['rev-parse', '--is-inside-work-tree', '--revs-only', 'HEAD', 'HEAD^{tree}'], 5_000);
+    const [inside, headRevision, headTree] = repo.stdout.trim().split(/\r?\n/);
+    if (repo.status !== 0 || inside !== 'true') return null;
     const snapshotEnv = {
       ...process.env,
       GIT_INDEX_FILE: indexPath,
@@ -79,12 +82,7 @@ export async function createPreSessionGitCommit(projectPath: string): Promise<st
     const tree = await runGitCommand(projectPath, ['write-tree'], 5_000, snapshotEnv);
     const treeRevision = tree.status === 0 ? tree.stdout.trim() : '';
     if (!treeRevision) return null;
-    if (headRevision) {
-      const headTree = await runGitCommand(projectPath, ['rev-parse', `${headRevision}^{tree}`], 5_000);
-      if (headTree.status === 0 && headTree.stdout.trim() === treeRevision) {
-        return retainPreSessionGitCommit(projectPath, headRevision);
-      }
-    }
+    if (headRevision && headTree === treeRevision) return retainVerifiedCommit(projectPath, headRevision);
     const message = 'SoloMap pre-session rollback snapshot';
     const commitArgs = ['commit-tree', treeRevision, ...(headRevision ? ['-p', headRevision] : []), '-m', message];
     const commit = await runGitCommand(projectPath, commitArgs, 5_000, snapshotEnv);
@@ -93,7 +91,7 @@ export async function createPreSessionGitCommit(projectPath: string): Promise<st
       console.warn('SoloMap pre-session Git snapshot commit failed:', commit.stderr);
       return null;
     }
-    return retainPreSessionGitCommit(projectPath, revision);
+    return retainVerifiedCommit(projectPath, revision);
   } catch (error) {
     console.error('Failed to create pre-session git commit:', error);
     return null;
